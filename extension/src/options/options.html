@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TBN+ 中文字幕：设置</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 14px/1.6 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; margin: 0; padding: 24px; background: #f6f7f9; color: #1b1d21; }
+    main { max-width: 760px; margin: 0 auto; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    p.lead { margin: 0 0 20px; color: #5b6069; }
+    section { background: #fff; border: 1px solid #e3e6ea; border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
+    section h2 { font-size: 15px; margin: 0 0 12px; }
+    label { display: block; margin: 10px 0 4px; font-weight: 600; }
+    .hint { color: #6b7280; font-weight: 400; font-size: 12px; }
+    input[type=text], input[type=password], input[type=number], select, textarea { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #cfd4da; border-radius: 6px; font: inherit; background: #fff; color: inherit; }
+    textarea { min-height: 120px; font-family: Consolas, monospace; font-size: 12px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .row > div { flex: 1 1 200px; }
+    button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid #2f6fed; background: #2f6fed; color: #fff; cursor: pointer; }
+    button.secondary { background: #fff; color: #2f6fed; }
+    button:disabled { opacity: .55; cursor: default; }
+    .status { margin-top: 10px; padding: 8px 10px; border-radius: 6px; background: #eef2ff; color: #24356b; white-space: pre-wrap; }
+    .status.bad { background: #fdecea; color: #8a1c14; }
+    .status.good { background: #e8f6ec; color: #14532d; }
+    .actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
+    .saved { color: #146c34; font-size: 12px; }
+    .inline { display: flex; gap: 8px; align-items: center; }
+    .inline input { flex: 1 1 auto; }
+    label.check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; }
+    label.check input { margin-top: 3px; }
+    .dim { opacity: .5; }
+    .master { display: flex; justify-content: space-between; align-items: center; gap: 16px; border-left: 4px solid #2f6fed; }
+    .master.off { border-left-color: #9aa0a6; background: #fafbfc; }
+    .master h2 { margin: 0 0 2px; }
+    .master-meta { flex: 1 1 auto; }
+    .master-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e8f6ec; color: #14532d; }
+    .badge.off { background: #eceff3; color: #5b6069; }
+    .switch { position: relative; display: inline-block; width: 46px; height: 26px; margin: 0; cursor: pointer; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider { position: absolute; inset: 0; background: #cfd4da; border-radius: 26px; transition: background 160ms ease; }
+    .slider::before { content: ""; position: absolute; left: 3px; top: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.22); transition: transform 160ms ease; }
+    .switch input:checked + .slider { background: #2f6fed; }
+    .switch input:checked + .slider::before { transform: translateX(20px); }
+    .switch input:focus-visible + .slider { outline: 2px solid #2f6fed; outline-offset: 2px; }
+    details summary { cursor: pointer; font-weight: 600; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>TBN+ 中文字幕</h1>
+  <p class="lead">本机 DSH 提供翻译。所有设置只保存在这个浏览器的扩展存储里，不会同步，也不会进入分享包。</p>
+
+  <section id="masterSection" class="master">
+    <div class="master-meta">
+      <h2>服务总开关</h2>
+      <div id="masterDesc" class="hint">开启后在 TBN+ 直播页自动拉流翻译；关闭后立刻停止所有拉流与翻译请求并恢复原生英文字幕。</div>
+    </div>
+    <div class="master-right">
+      <span id="masterBadge" class="badge">已开启</span>
+      <label class="switch" for="enabled" title="打开或关闭整体翻译服务">
+        <input id="enabled" type="checkbox">
+        <span class="slider"></span>
+      </label>
+    </div>
+  </section>
+
+  <section>
+    <h2>1. 本机 DSH 服务</h2>
+    <label for="dshBaseUrl">服务地址</label>
+    <input id="dshBaseUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:31800/api/v1">
+    <label for="dshApiKey">API Key <span class="hint">（dsk_ 开头；只存在本机浏览器里）</span></label>
+    <div class="inline">
+      <input id="dshApiKey" type="password" spellcheck="false" autocomplete="off" placeholder="dsk_...">
+      <button id="revealKey" class="secondary" type="button">显示</button>
+    </div>
+    <div class="actions">
+      <button id="testConnection" type="button">测试连接</button>
+      <span id="connectionState" class="saved"></span>
+    </div>
+    <div id="connectionStatus" class="status" hidden></div>
+  </section>
+
+  <section>
+    <h2>2. 翻译工作区</h2>
+    <p class="hint">工作区里放着术语表、讲员译名与《圣经·新译本》英中对照。会话只读访问它。</p>
+    <label for="workspaceId">选择工作区</label>
+    <select id="workspaceId"><option value="">（先测试连接，再选择）</option></select>
+    <div id="workspacePath" class="hint"></div>
+    <details>
+      <summary>注册一个新工作区</summary>
+      <div class="row">
+        <div>
+          <label for="newWorkspacePath">本机目录</label>
+          <input id="newWorkspacePath" type="text" spellcheck="false" placeholder="D:\TBN\workspace">
+        </div>
+        <div>
+          <label for="newWorkspaceName">名称</label>
+          <input id="newWorkspaceName" type="text" value="TBN-Translator">
+        </div>
+      </div>
+      <div class="actions">
+        <button id="createWorkspace" type="button" class="secondary">注册</button>
+        <span id="workspaceState" class="saved"></span>
+      </div>
+    </details>
+  </section>
+
+  <section>
+    <h2>3. 质量预设与显示</h2>
+    <div class="row">
+      <div>
+        <label for="activePresetId">质量预设</label>
+        <select id="activePresetId"></select>
+      </div>
+      <div>
+        <label for="displayMode">字幕显示</label>
+        <select id="displayMode">
+          <option value="zh-only">纯中文</option>
+          <option value="bilingual">中英双语</option>
+          <option value="en-only">原英文</option>
+        </select>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="subtitleLayoutMode">字幕布局</label>
+        <select id="subtitleLayoutMode">
+          <option value="rollup">多行上滚（推荐）</option>
+          <option value="popon">单条替换</option>
+        </select>
+      </div>
+      <div>
+        <label for="subtitleRollupRows">上滚行数（2–3）</label>
+        <input id="subtitleRollupRows" type="number" min="2" max="3" step="1">
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="subtitleSizeMode">字号模式</label>
+        <select id="subtitleSizeMode">
+          <option value="responsive">按画面高度自适应（推荐）</option>
+          <option value="fixed">固定像素</option>
+        </select>
+      </div>
+      <div>
+        <label for="subtitleFontScale">字号倍率（0.6–2.0）<span class="hint">（自适应模式）</span></label>
+        <input id="subtitleFontScale" type="number" min="0.6" max="2" step="0.05">
+      </div>
+      <div>
+        <label for="subtitleFontSizePx">固定字号（14–48）<span class="hint">（固定模式）</span></label>
+        <input id="subtitleFontSizePx" type="number" min="14" max="48" step="1">
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="subtitleBackdropOpacity">底色不透明度（0–1）</label>
+        <input id="subtitleBackdropOpacity" type="number" min="0" max="1" step="0.02">
+      </div>
+      <div>
+        <label for="subtitleLineHeight">行距（1.1–2.0）</label>
+        <input id="subtitleLineHeight" type="number" min="1.1" max="2" step="0.05">
+      </div>
+      <div>
+        <label for="subtitleBottomMarginPct">底部边距（2–25%）</label>
+        <input id="subtitleBottomMarginPct" type="number" min="2" max="25" step="1">
+      </div>
+    </div>
+    <label class="check" for="channelLabelsEnabled">
+      <input id="channelLabelsEnabled" type="checkbox">
+      <span>首页直播频道卡片显示大字中文标签<span class="hint">（方便老人选台；独立于上方翻译总开关，关闭翻译后仍可保留）</span></span>
+    </label>
+  </section>
+
+  <section>
+    <h2>4. 弹性节奏与显示体验</h2>
+    <div class="row">
+      <div>
+        <label for="maxLagSeconds">最大容忍延时（10–120 秒）</label>
+        <input id="maxLagSeconds" type="number" min="10" max="120" step="1">
+      </div>
+      <div>
+        <label for="overloadSkipSeconds">过载跳过阈值（≥ 最大延时，≤ 180）</label>
+        <input id="overloadSkipSeconds" type="number" min="10" max="180" step="1">
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="minHoldMs">最短停留（1600–3000 毫秒）</label>
+        <input id="minHoldMs" type="number" min="1600" max="3000" step="50">
+      </div>
+      <div>
+        <label for="maxHoldMs">最长停留（≤ 8000 毫秒）</label>
+        <input id="maxHoldMs" type="number" min="1600" max="8000" step="50">
+      </div>
+      <div>
+        <label for="msPerChar">每字阅读时间（80–250 毫秒）</label>
+        <input id="msPerChar" type="number" min="80" max="250" step="5">
+      </div>
+      <div>
+        <label for="idleClearSeconds">无新句空窗保留（3–30 秒）</label>
+        <input id="idleClearSeconds" type="number" min="3" max="30" step="1">
+      </div>
+    </div>
+    <label class="check" for="strictMinHoldOnTime">
+      <input id="strictMinHoldOnTime" type="checkbox">
+      <span>准时字幕也保留完整阅读时长<span class="hint">（关闭则回到「画面一到就抢先替换」的旧行为）</span></span>
+    </label>
+    <label class="check" for="displayMergeEnabled">
+      <input id="displayMergeEnabled" type="checkbox">
+      <span>显示层自动拼接短残句<span class="hint">（纯本地合并，不额外等待、不消耗 token）</span></span>
+    </label>
+    <label class="check" for="sentenceBoundaryEnabled">
+      <input id="sentenceBoundaryEnabled" type="checkbox">
+      <span>翻译前等待英文整句收尾<span class="hint">（过半句时最多再等一会儿，凑成整句再翻译，中文语序更自然）</span></span>
+    </label>
+    <div class="row">
+      <div>
+        <label for="sentenceHoldMs">等待整句最长时间（0–5000 毫秒）</label>
+        <input id="sentenceHoldMs" type="number" min="0" max="5000" step="100">
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="displayMergeMaxChars">拼接最大字数（16–80）</label>
+        <input id="displayMergeMaxChars" type="number" min="16" max="80" step="1">
+      </div>
+      <div>
+        <label for="displayMergeShortThreshold">短残句阈值（4–20）</label>
+        <input id="displayMergeShortThreshold" type="number" min="4" max="20" step="1">
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. 会话</h2>
+    <p class="hint">初版全程固定保持同一个持久会话（标题以 [TBN-Sub] 开头），刷新、换频道、重开浏览器或超时恢复均沿用此会话，不会新建额外会话。如需彻底重开，在 DSH 中删除该会话后重新播放即可。</p>
+    <div class="actions">
+      <span id="activeSession" class="hint"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>6. 会话提示词（进阶）</h2>
+    <details>
+      <summary>自定义 Head Prompt</summary>
+      <p class="hint">留空使用当前预设内置的逐字提示词。自定义时请保留 NDJSON 输出格式要求；保存后新会话生效。</p>
+      <textarea id="customSystemPrompt" spellcheck="false" placeholder="（留空 = 使用预设内置提示词）"></textarea>
+      <div class="actions">
+        <button id="resetPrompt" class="secondary" type="button">恢复预设</button>
+        <span id="promptState" class="saved"></span>
+      </div>
+    </details>
+  </section>
+
+  <section>
+    <h2>7. 便携配置（不含密钥）</h2>
+    <p class="hint">导出的 JSON 只包含可迁移的节奏、拼接与显示设置；<b>不会</b>包含 API Key、翻译工作区或会话 ID。导入时这些本机字段一律保持不变。</p>
+    <div class="actions">
+      <button id="exportConfig" class="secondary" type="button">导出配置 JSON</button>
+      <button id="importConfig" class="secondary" type="button">导入配置 JSON</button>
+      <input id="importConfigFile" type="file" accept=".json,application/json" hidden>
+      <span id="configFileState" class="saved"></span>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button id="save" type="button">保存设置</button>
+    <span id="saveState" class="saved"></span>
+    <span id="validation" class="status bad" hidden></span>
+  </div>
+</main>
+<script type="module" src="options.js"></script>
+</body>
+</html>

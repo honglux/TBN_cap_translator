@@ -1,0 +1,80 @@
+{
+  "manifest_version": 3,
+  "name": "TBN+ 中文字幕（TBN Live Translator）",
+  "short_name": "TBN 中文字幕",
+  "version": "1.0.0",
+  "description": "给 TBN+ 直播换上纯中文字幕：提前读取直播里的英文字幕，交给本机 DSH 的单个持久会话翻译。",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "storage",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://www.tbnplus.com/*",
+    "https://*.mediatailor.us-east-1.amazonaws.com/*",
+    "https://*.jwplive.com/*",
+    "https://*.fast.jwp.services/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "src/background/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.tbnplus.com/*"
+      ],
+      "js": [
+        "src/content/main_sniffer.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.tbnplus.com/*"
+      ],
+      "js": [
+        "src/content/content_loader.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "config.defaults.json",
+        "src/content/content.js",
+        "src/content/content_loader.js",
+        "src/content/main_sniffer.js",
+        "src/content/overlay.css",
+        "src/content/overlay_ui.js",
+        "src/shared/bible.js",
+        "src/shared/constants.js",
+        "src/shared/harness_prompts.js",
+        "src/shared/harness_render.js",
+        "src/shared/storage.js",
+        "src/shared/validators.js",
+        "src/engine/coalescing_queue.js",
+        "src/engine/hls_poller.js",
+        "src/engine/ndjson_parser.js",
+        "src/engine/pacing_engine.js",
+        "src/decoder/cea608_decoder.js",
+        "src/decoder/decoder_worker.js",
+        "src/decoder/ts_parser.js",
+        "src/decoder/vtt_parser.js",
+        "src/shared/channel_labels.js",
+        "src/content/channel_overlay.js"
+      ],
+      "matches": [
+        "https://www.tbnplus.com/*"
+      ]
+    }
+  ],
+  "options_page": "src/options/options.html",
+  "action": {
+    "default_title": "TBN+ 中文字幕：设置"
+  }
+}

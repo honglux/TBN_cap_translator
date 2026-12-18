@@ -1,0 +1,324 @@
+// Client of the local DSH web service, inside the extension's service worker (contract
+// dsh-web-service-client.md). Loopback only: the API key never leaves chrome.storage.local.
+import { NdjsonParser } from "../engine/ndjson_parser.js";
+import { MODEL_ID } from "../shared/constants.js";
+
+const TERMINAL = new Set(["turn_end", "done", "error", "http_error", "transport_error"]);
+
+/** GET /models names the provider that owns a model; POST /sessions only honours reasoningEffort with it. */
+const PROVIDER_TTL_MS = 300000; // the host does not change providers mid-viewing
+const providers = new Map(); // base URL -> { provider, atMs }
+
+export class HostError extends Error {
+  constructor(code, message, status = null) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/** Does an error text say the model account has run out of quota? */
+export function looksLikeQuotaExhaustion(text) {
+  const value = String(text || "").toLowerCase();
+  return ["quota", "insufficient", "balance", "额度", "余额", "rate limit", "ratelimit", "too many requests", "exhausted"]
+    .some((sign) => value.includes(sign));
+}
+
+/**
+ * One request to the host. Loopback traffic must not go through the system proxy: the extension's
+ * host permissions cover 127.0.0.1 and Chrome connects directly for them.
+ */
+async function request(config, path, { method = "GET", body = null, signal = null, timeoutMs = 30000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const response = await fetch(config.dshBaseUrl.replace(/\/+$/, "") + path, {
+      method,
+      headers: {
+        Authorization: "Bearer " + config.dshApiKey,
+        ...(body === null ? {} : { "Content-Type": "application/json; charset=utf-8" }),
+      },
+      body: body === null ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (response.status === 401) throw new HostError("AUTH_401", "API Key 被拒绝（401）", 401);
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw new HostError("HTTP_" + response.status, `请求失败（${response.status}）：${text.slice(0, 200)}`, response.status);
+    }
+    const document = await response.json().catch(() => ({}));
+    if (document && document.ok === false) {
+      throw new HostError(document.code || "ERROR", document.error || "请求失败", response.status);
+    }
+    return document.data === undefined ? document : document.data;
+  } catch (error) {
+    if (error instanceof HostError) throw error;
+    const name = error && error.name;
+    if (name === "AbortError") throw new HostError("TIMEOUT", "连接本机 DSH 超时");
+    throw new HostError("HOST_UNREACHABLE", "连不上本机 DSH（127.0.0.1）");
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export const dsh = {
+  status: (config, options) => request(config, "/system/status", options),
+  models: (config, options) => request(config, "/models", options),
+  workspaces: (config, options) => request(config, "/workspaces", options),
+  createWorkspace: (config, path, title) => request(config, "/workspaces", { method: "POST", body: { path, title } }),
+  /**
+   * Entries of a local directory. The host answers `{ data: { path, entries, … } }`; callers want the
+   * array (0.9.4 changed this from a bare array — reading `data` directly silently emptied the list).
+   */
+  directoryEntries: async (config, path, options) => {
+    const data = await request(config, "/fs/list?path=" + encodeURIComponent(path) + "&all=1", options);
+    if (Array.isArray(data)) return data;
+    return data && Array.isArray(data.entries) ? data.entries : [];
+  },
+  listSessions: async (config, workspaceId, options) => {
+    const query = workspaceId ? "?workspaceId=" + encodeURIComponent(workspaceId) : "";
+    const data = await request(config, "/sessions" + query, options);
+    return Array.isArray(data) ? data : [];
+  },
+  getSession: (config, sessionId) => request(config, "/sessions/" + encodeURIComponent(sessionId)),
+  createSession: (config, body) => request(config, "/sessions", { method: "POST", body }),
+  /** PUT /sessions/{id} — the only reliable way to change reasoningEffort on a live session. */
+  updateSession: (config, sessionId, patch) => request(config, "/sessions/" + encodeURIComponent(sessionId),
+    { method: "PUT", body: patch }),
+  setSystemPrompt: (config, sessionId, systemPrompt) => request(config, "/sessions/" + encodeURIComponent(sessionId) + "/system-prompt",
+    { method: "PUT", body: { systemPrompt } }),
+  setPermission: (config, sessionId, preset) => request(config, "/sessions/" + encodeURIComponent(sessionId) + "/permission",
+    { method: "PUT", body: { preset } }),
+  cancelSession: (config, sessionId) => request(config, "/sessions/" + encodeURIComponent(sessionId) + "/cancel",
+    { method: "POST", body: {} }),
+  compact: (config, sessionId) => request(config, "/sessions/" + encodeURIComponent(sessionId) + "/compact", { method: "POST", body: {} }),
+  deleteSession: (config, sessionId) => request(config, "/sessions/" + encodeURIComponent(sessionId), { method: "DELETE" }),
+};
+
+/**
+ * The provider that owns MODEL_ID (`deepseek-account` on this host). `POST /sessions` without it
+ * ignores reasoningEffort and leaves the session at the host default ("max").
+ */
+export async function providerFor(config, { force = false } = {}) {
+  const key = String(config.dshBaseUrl || "");
+  const cached = providers.get(key);
+  if (!force && cached && Date.now() - cached.atMs < PROVIDER_TTL_MS) return cached.provider;
+  const data = await dsh.models(config);
+  const list = Array.isArray(data) ? data : (data && Array.isArray(data.models) ? data.models : []);
+  const hit = list.find((model) => model && model.id === MODEL_ID);
+  const provider = (hit && hit.provider) || (data && data.defaultModel && data.defaultModel.provider) || "";
+  if (provider) providers.set(key, { provider, atMs: Date.now() });
+  return provider;
+}
+
+/** Forget the provider lookup (the settings page changed the host). */
+export function resetProviderCache() {
+  providers.clear();
+}
+
+/** Health as the HUD shows it: "online", "offline", "auth-error". */
+export async function hostHealth(config) {
+  try {
+    await dsh.status(config, { timeoutMs: 8000 });
+    return "online";
+  } catch (error) {
+    return error.code === "AUTH_401" ? "auth-error" : "offline";
+  }
+}
+
+/**
+ * One streaming turn. Returns a promise of { record, cues, deltas, outcome, errorCode }.
+ *
+ * `onEvent({ type, data, tMs })` sees every frame (for the HUD stage indicator); `onCue(translatedCue)`
+ * sees each parsed cue as soon as its line is complete. The turn stops on turn_end, on an error, or
+ * when it stalls (no reasoning / tool / delta for stallTimeoutMs) or runs past hardTimeoutMs.
+ */
+export async function streamTurn(config, sessionId, prompt, {
+  batchId, cueIds, presetId, turnIndex, coveredSpeechSec,
+  stallTimeoutMs = 25000, hardTimeoutMs = 60000, onEvent = null, onCue = null, signal = null,
+} = {}) {
+  const started = performance.now();
+  const parser = new NdjsonParser({ cueIds, batchId });
+  const record = {
+    recordId: "turn-" + Math.random().toString(16).slice(2, 10) + Date.now().toString(16),
+    sessionId, batchId, presetId, turnIndex, cueCount: cueIds.length,
+    coveredSpeechSec: Math.round(coveredSpeechSec * 100) / 100,
+    ttftMs: null, thinkingMs: 0, toolMs: 0, totalTurnMs: 0, throughputRatioR: 0, toolCallCount: 0,
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitRate: 0,
+    parsedCueCount: 0, missingCueCount: 0, outcome: "error", errorCode: null, timestampMs: Date.now(),
+  };
+  const deltas = [];
+  const cues = [];
+  const openCalls = [];
+  let mark = 0;
+  let outcome = "error";
+  let errorCode = "STREAM_CLOSED";
+
+  const controller = new AbortController();
+  if (signal) signal.addEventListener("abort", () => controller.abort(), { once: true });
+  let stallTimer = null;
+  let hardTimer = null;
+  let aborted = null;
+  const armStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      aborted = "STALL_TIMEOUT";
+      controller.abort();
+    }, stallTimeoutMs);
+  };
+  hardTimer = setTimeout(() => {
+    aborted = "HARD_TIMEOUT";
+    controller.abort();
+  }, hardTimeoutMs);
+
+  const consume = (event) => {
+    const elapsed = Math.round(performance.now() - started);
+    event.tMs = elapsed;
+    if (onEvent) onEvent(event);
+    const kind = event.type;
+    if (kind === "delta") {
+      if (record.ttftMs === null) record.ttftMs = elapsed;
+      const chunk = event.data && event.data.delta ? event.data.delta : "";
+      deltas.push(chunk);
+      for (const cue of parser.push(chunk)) {
+        cues.push(cue);
+        if (onCue) onCue(cue);
+      }
+    } else if (kind === "reasoning") {
+      record.thinkingMs += Math.max(0, elapsed - mark);
+    } else if (kind === "tool_call") {
+      record.toolCallCount++;
+      openCalls.push(elapsed);
+    } else if (kind === "tool_result") {
+      if (openCalls.length) record.toolMs += Math.max(0, elapsed - openCalls.shift());
+    } else if (kind === "usage") {
+      const usage = (event.data && event.data.usage) || {};
+      record.inputTokens += Number(usage.inputTokens) || 0;
+      record.outputTokens += Number(usage.outputTokens) || 0;
+      record.cacheReadTokens += Number(usage.cacheReadTokens) || 0;
+    }
+    if (kind === "reasoning" || kind === "tool_call" || kind === "tool_result" || kind === "delta") mark = elapsed;
+  };
+
+  armStall();
+  try {
+    const response = await fetch(config.dshBaseUrl.replace(/\/+$/, "") + "/sessions/" + encodeURIComponent(sessionId) + "/prompt-stream", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + config.dshApiKey,
+        "Content-Type": "application/json; charset=utf-8",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({ prompt, mode: "normal" }),
+      signal: controller.signal,
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw new HostError(response.status === 401 ? "AUTH_401" : "HTTP_" + response.status, text.slice(0, 200), response.status);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let name = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      armStall();
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).replace(/\r$/, "");
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+        if (line.startsWith("event:")) {
+          name = line.slice(6).trim();
+          continue;
+        }
+        if (line.startsWith(":")) continue; // ": ping"
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "" || payload === "[DONE]") continue;
+        let data = null;
+        try {
+          data = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        const type = data === "done" ? "done" : (name || classify(data));
+        consume({ type, data });
+        if (type === "turn_end") {
+          outcome = "ok";
+          errorCode = null;
+        }
+        if (type === "error") {
+          outcome = "error";
+          errorCode = looksLikeQuotaExhaustion(JSON.stringify(data)) ? "QUOTA_EXHAUSTED" : "TURN_ERROR";
+        }
+        if (TERMINAL.has(type)) {
+          try {
+            reader.cancel();
+          } catch {
+            // the stream is over anyway
+          }
+          break;
+        }
+      }
+      if (outcome === "ok" || (errorCode && errorCode !== "STREAM_CLOSED")) break;
+    }
+    for (const cue of parser.push("")) cues.push(cue);
+    for (const cue of parser.flush()) {
+      cues.push(cue);
+      if (onCue) onCue(cue);
+    }
+  } catch (error) {
+    if (error instanceof HostError) {
+      errorCode = error.code;
+      if (errorCode === "AUTH_401") outcome = "error";
+    } else if (error && error.name === "AbortError") {
+      errorCode = aborted || "STALL_TIMEOUT";
+      outcome = "timeout";
+    } else {
+      errorCode = "HOST_UNREACHABLE";
+    }
+  } finally {
+    clearTimeout(stallTimer);
+    clearTimeout(hardTimer);
+  }
+  const result = parser.finish();
+  for (const cue of result.missing) cues.push(cue);
+  // A merged entry covers several input cues: count what is covered, not the number of lines.
+  const parsed = cues.reduce((total, cue) => total + (cue.parseStatus === "missing" ? 0 : cue.coveredCueIds.length), 0);
+  const missing = cueIds.length - parsed;
+  if (outcome === "ok" && missing) outcome = "partial";
+  if (outcome === "ok") errorCode = null;
+  record.parsedCueCount = parsed;
+  record.missingCueCount = missing;
+  record.totalTurnMs = Math.round(performance.now() - started);
+  record.throughputRatioR = coveredSpeechSec > 0 ? Math.round((record.totalTurnMs / 1000 / coveredSpeechSec) * 1000) / 1000 : 0;
+  const totalInput = record.inputTokens + record.cacheReadTokens;
+  record.cacheHitRate = totalInput ? Math.round((record.cacheReadTokens / totalInput) * 1000) / 1000 : 0;
+  record.outcome = outcome;
+  record.errorCode = errorCode;
+  record.timestampMs = Date.now();
+  return { record, cues, deltas: deltas.join(""), outcome, errorCode };
+}
+
+function classify(data) {
+  if (!data || typeof data !== "object") return "other";
+  if ("reasoning" in data || "thinking" in data) return "reasoning";
+  if ("result" in data) return "tool_result";
+  if ("id" in data && "name" in data && ("arguments" in data || "input" in data)) return "tool_call";
+  if ("usage" in data) return "usage";
+  if ("reason" in data) return "turn_end";
+  if ("error" in data || "message" in data) return "error";
+  if ("delta" in data) return "delta";
+  if ("sessionId" in data) return "connected";
+  return "other";
+}

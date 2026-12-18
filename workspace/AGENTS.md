@@ -1,0 +1,55 @@
+# TBN-Translator 工作区（只读参考库）
+
+本工作区只给 TBN+ 直播字幕翻译会话做参考查阅。**只读**：不要写入、修改、移动或删除任何文件，不要执行任何会改动文件的命令。
+
+## 文件布局
+
+| 文件 | 内容 |
+|---|---|
+| `glossary.md` | 神学术语、人名地名、教会用语的中英对照表 |
+| `programs/tbn_hosts.md` | TBN 常见讲员、节目与口头习惯 |
+| `bible/INDEX.md` | 圣经 66 卷索引：卷代码、中英文书卷名、章数、对应文件 |
+| `bible/cnvs_en/` | 《圣经·新译本》简体与英文（KJV）逐节对照，每卷一个文件，每节一行 |
+| `bible/lookup_bible.py` | 可选的快速查经脚本（只读） |
+
+对照文件的每一行是一节：
+
+```
+<卷代码> <章>:<节> | <英文> | <新译本>
+Rom 4:19 | And being not weak in faith, he considered not his own body now dead ... | 他快到一百岁的时候，想到自己的身体好像已经死了……
+```
+
+## 怎么查
+
+1. **显式引用**（讲员报了出处，如 Romans 8:28、诗篇 23 篇）：在对应书卷文件里找以 `Rom 8:28 |` 开头的那一行。书卷代码与文件名见 `bible/INDEX.md`。
+2. **隐式引用**（讲员直接背诵英文经句，没报出处）：取句中 3–4 个关键英文实词，在 `bible/cnvs_en/` 里搜索英文栏，命中的行右侧就是新译本原句。
+3. 每行只有一节经文，按行读取或搜索，返回内容很小。不要通读整卷。
+
+### 文件名与搜索路径（照着写，别臆造）
+
+`bible/cnvs_en/` 里的文件名是**序号 + 书卷代码 + 英文名（无空格）+ 中文名 + `.txt`**，例如：
+
+```
+09_1SA_1Samuel_撒母耳记上.txt
+23_ISA_Isaiah_以赛亚书.txt
+45_ROM_Romans_罗马书.txt
+```
+
+因此**不要**写 `bible/cnvs_en/Romans.txt`（不存在，`grep` 会以 `exit 2` 报 IO error）。搜索时把路径**直接设为目录**，让工具自己匹配文件：
+
+```bash
+grep -rn "^Rom 8:28 |" bible/cnvs_en/
+grep -rni "considered not his own body" bible/cnvs_en/
+```
+
+要找某一卷的确切文件名，先 `ls bible/cnvs_en/` 或看 `bible/INDEX.md`，不要靠猜。
+
+## 查经脚本（可选）
+
+```
+python bible/lookup_bible.py "Rom 4:19"                 按出处查（可写多项：Rom 4:19-21; John 3:16）
+python bible/lookup_bible.py --search "considered not his own body now dead"   按英文关键词找隐式引用
+python bible/lookup_bible.py --search "deadness of Sarah" --top 5
+```
+
+脚本只读取 `bible/cnvs_en/` 下的文件，不写任何东西。

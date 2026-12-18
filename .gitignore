@@ -1,0 +1,39 @@
+# ==============================================================================
+# User-facing release policy: ONLY runtime artifacts (README.md, .gitignore,
+# extension/ runtime files, and non-copyright workspace/ reference templates)
+# are tracked. Everything dev-only, private, or copyrighted is strictly ignored.
+# ==============================================================================
+
+# --- Development tooling, specs, tests, agents & scratch ---
+.agents/
+.specify/
+specs/
+docs/
+tools/
+extension/tests/
+Start-TBN-Chrome.bat
+_scratch/
+
+# --- Private browser profile & local credentials (never commit or share) ---
+chrome-profile/
+docs/dsh_api.txt
+
+# --- Local copyrighted Bible texts (personal workspace only) ---
+workspace/bible/
+
+# --- Build outputs, recordings & generated exports ---
+dist/
+captions/
+*.png
+*.jpg
+*.jpeg
+*.ts
+*.srt
+*.zip
+
+# --- Python / Node / OS artifacts ---
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+Thumbs.db

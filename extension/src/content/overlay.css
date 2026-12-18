@@ -1,0 +1,294 @@
+/* TBN+ 中文字幕 — 播放器内叠层与控件。
+   The native captions stay in the DOM (they are the playback anchor) but become invisible: opacity 0
+   keeps JW Player updating them, display:none would let the browser skip the work. Everything the
+   extension draws lives in #tbnsub-layer, mounted inside the player and inside the fullscreen element
+   when there is one; it never takes pointer events except for the control bar buttons. */
+
+/* The native captions are hidden only while the extension is replacing them: the class
+   `tbnsub-hide-native` is put on the player exactly when translation is on and the display mode is
+   not "原英文". Turning translation off (or choosing 原英文) removes it, so the player's own English
+   captions reappear immediately. */
+.jwplayer.tbnsub-hide-native .jw-captions,
+.jwplayer.tbnsub-hide-native .jw-captions-window,
+.jwplayer.tbnsub-hide-native .jw-text-track-display,
+.jwplayer.tbnsub-hide-native .jw-text-track-cue {
+  opacity: 0 !important;
+  visibility: visible !important;
+  pointer-events: none !important;
+}
+
+#tbnsub-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2147483000;
+  pointer-events: none;
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  color: #fff;
+  contain: layout style;
+  /* The player box is the measuring container: `cqh` below scales with its height, not the viewport,
+     so the same setting reads well at 1080p, 2K, 4K and across windowed ↔ fullscreen. */
+  container-type: size;
+}
+
+/* ---- subtitles ---- */
+
+#tbnsub-layer .tbnsub-sub {
+  position: absolute;
+  /* left:0 + right:0 + width:fit-content gives Blink the full 88% box to shrink-wrap in;
+     left:50% without a width caps the available width at 50% of the player (~21 Chinese chars). */
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: 88%;
+  bottom: var(--tbnsub-bottom, 8%);
+  padding: 0.18em 0.5em;
+  border-radius: 0.22em;
+  background: rgba(0, 0, 0, var(--tbnsub-backdrop, 0.68));
+  /* Default: responsive. `cqh` has to be declared on a child of the container (the layer itself). */
+  font-size: clamp(16px, calc(4.2cqh * var(--tbnsub-scale, 1)), 64px);
+  line-height: var(--tbnsub-line, 1.4);
+  text-align: center;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+  white-space: pre-line;
+  word-break: break-word;
+  text-wrap: balance;
+  transition: opacity 120ms linear;
+}
+
+/* Fixed pixel size: the viewer's px value wins over the responsive clamp. */
+#tbnsub-layer.tbnsub-size-fixed .tbnsub-sub {
+  font-size: var(--tbnsub-font, 26px);
+}
+
+/* ---- multi-row roll-up: newest line at the bottom, older lines above, dimmed but readable ---- */
+
+#tbnsub-layer .tbnsub-sub.tbnsub-rollup {
+  padding: 0.14em 0.55em;
+}
+
+#tbnsub-layer .tbnsub-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.06em;
+}
+
+#tbnsub-layer .tbnsub-rows[hidden] {
+  display: none;
+}
+
+#tbnsub-layer .tbnsub-row {
+  display: block;
+  white-space: pre-line;
+  word-break: break-word;
+  text-wrap: balance;
+}
+
+#tbnsub-layer .tbnsub-row-prev {
+  opacity: 0.82;
+}
+
+#tbnsub-layer .tbnsub-row-curr {
+  opacity: 1;
+  animation: tbnsub-rise 160ms ease-out;
+}
+
+@keyframes tbnsub-rise {
+  from { transform: translateY(0.35em); opacity: 0.35; }
+  to { transform: none; opacity: 1; }
+}
+
+#tbnsub-layer .tbnsub-sub[hidden] {
+  display: none;
+}
+
+#tbnsub-layer .tbnsub-sub .tbnsub-en {
+  display: block;
+  margin-top: 0.15em;
+  font-size: 0.72em;
+  opacity: 0.82;
+}
+
+/* ---- the small notice above the subtitles (status messages) ---- */
+
+#tbnsub-layer .tbnsub-notice {
+  position: absolute;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: 88%;
+  bottom: calc(var(--tbnsub-bottom, 8%) + clamp(16px, calc(4.2cqh * var(--tbnsub-scale, 1)), 64px) * 2.6);
+  padding: 0.25em 0.7em;
+  border-radius: 0.3em;
+  background: rgba(20, 20, 20, 0.82);
+  font-size: calc(clamp(16px, calc(4.2cqh * var(--tbnsub-scale, 1)), 64px) * 0.55);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 200ms linear;
+}
+
+#tbnsub-layer.tbnsub-size-fixed .tbnsub-notice {
+  bottom: calc(var(--tbnsub-bottom, 8%) + var(--tbnsub-font, 26px) * 2.6);
+  font-size: calc(var(--tbnsub-font, 26px) * 0.55);
+}
+
+#tbnsub-layer .tbnsub-notice.tbnsub-visible {
+  opacity: 1;
+}
+
+/* ---- the floating control bar ---- */
+
+#tbnsub-layer .tbnsub-bar {
+  position: absolute;
+  right: 12px;
+  bottom: 62px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(16, 16, 16, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 12px;
+  line-height: 1;
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+#tbnsub-layer.tbnsub-bar-open .tbnsub-bar,
+#tbnsub-layer .tbnsub-bar:hover,
+#tbnsub-layer .tbnsub-bar:focus-within {
+  opacity: 1;
+  transform: none;
+}
+
+#tbnsub-layer .tbnsub-bar button {
+  all: unset;
+  cursor: pointer;
+  padding: 4px 7px;
+  border-radius: 5px;
+  color: #e8e8e8;
+  background: rgba(255, 255, 255, 0.08);
+  white-space: nowrap;
+}
+
+#tbnsub-layer .tbnsub-bar button:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+#tbnsub-layer .tbnsub-bar button.tbnsub-on {
+  background: #2f6fed;
+  color: #fff;
+}
+
+#tbnsub-layer .tbnsub-bar .tbnsub-state {
+  padding: 0 4px;
+  color: #bbb;
+  font-variant-numeric: tabular-nums;
+}
+
+#tbnsub-layer .tbnsub-bar .tbnsub-state.tbnsub-bad {
+  color: #ffb4a8;
+}
+
+/* ---- the collapsible HUD ---- */
+
+#tbnsub-layer .tbnsub-hud {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  min-width: 232px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(10, 10, 10, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font: 11px/1.5 Consolas, "Cascadia Mono", monospace;
+  color: #d6d6d6;
+  pointer-events: auto;
+  white-space: pre;
+}
+
+#tbnsub-layer .tbnsub-hud[hidden] {
+  display: none;
+}
+
+#tbnsub-layer .tbnsub-hud .tbnsub-hud-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+  color: #fff;
+}
+
+#tbnsub-layer .tbnsub-hud button {
+  all: unset;
+  cursor: pointer;
+  color: #8fb6ff;
+}
+
+#tbnsub-layer .tbnsub-hud .tbnsub-warn {
+  color: #ffcf7a;
+}
+
+#tbnsub-layer .tbnsub-hud .tbnsub-error {
+  color: #ff9c8f;
+}
+
+/* ---- fullscreen: the layer is moved into the fullscreen element, which is not always the player ---- */
+
+:fullscreen #tbnsub-layer {
+  position: absolute;
+}
+
+@media (max-width: 720px) {
+  #tbnsub-layer .tbnsub-bar {
+    flex-wrap: wrap;
+    right: 8px;
+    bottom: 52px;
+    max-width: calc(100% - 16px);
+  }
+}
+
+/* ---- elder-friendly Chinese channel labels over TBN+ Live Channels poster cards ---- */
+
+.tbnsub-card-host {
+  position: relative;
+}
+
+.tbnsub-card-label {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 35%;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 6%;
+  background: rgba(8, 10, 14, 0.86);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  container-type: inline-size;
+}
+
+.tbnsub-card-label-text {
+  display: block;
+  max-width: 100%;
+  color: #fff;
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  font-size: clamp(16px, 15cqw, 68px);
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: 0.08em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95);
+}
