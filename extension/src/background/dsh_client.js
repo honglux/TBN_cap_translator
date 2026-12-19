@@ -66,6 +66,41 @@ async function request(config, path, { method = "GET", body = null, signal = nul
   }
 }
 
+/**
+ * Read a workspace text file as raw UTF-8: GET /fs/download?path=<abs>&inline=1 (contract §2.1).
+ * The host streams the file itself (not a JSON envelope); HTTP 404 means the file does not exist yet.
+ */
+async function readRawText(config, absPath, { signal = null, timeoutMs = 15000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const response = await fetch(config.dshBaseUrl.replace(/\/+$/, "") + "/fs/download?path="
+      + encodeURIComponent(absPath) + "&inline=1", {
+      method: "GET",
+      headers: { Authorization: "Bearer " + config.dshApiKey },
+      signal: controller.signal,
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (response.status === 404) return null;
+    if (response.status === 401) throw new HostError("AUTH_401", "API Key 被拒绝（401）", 401);
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      throw new HostError("HTTP_" + response.status, `请求失败（${response.status}）：${text.slice(0, 200)}`, response.status);
+    }
+    return await response.text();
+  } catch (error) {
+    if (error instanceof HostError) throw error;
+    if (error && error.name === "AbortError") throw new HostError("TIMEOUT", "连接本机 DSH 超时");
+    throw new HostError("HOST_UNREACHABLE", "连不上本机 DSH（127.0.0.1）");
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export const dsh = {
   status: (config, options) => request(config, "/system/status", options),
   models: (config, options) => request(config, "/models", options),
@@ -79,6 +114,20 @@ export const dsh = {
     const data = await request(config, "/fs/list?path=" + encodeURIComponent(path) + "&all=1", options);
     if (Array.isArray(data)) return data;
     return data && Array.isArray(data.entries) ? data.entries : [];
+  },
+  /** GET /fs/download — raw UTF-8 text of a workspace file, or null on HTTP 404. */
+  readTextFile: (config, absPath, options) => readRawText(config, absPath, options),
+  /** GET /sessions/{id}/history — cold-safe paginated message history (contract §2.1). */
+  sessionHistory: async (config, sessionId, { maxMessages = 100, beforeSeq = null } = {}, options) => {
+    let path = "/sessions/" + encodeURIComponent(sessionId) + "/history?maxMessages=" + encodeURIComponent(maxMessages);
+    if (beforeSeq !== null && beforeSeq !== undefined) path += "&beforeSeq=" + encodeURIComponent(beforeSeq);
+    const data = await request(config, path, options);
+    return {
+      messages: Array.isArray(data && data.messages) ? data.messages : [],
+      hasMore: Boolean(data && data.hasMore),
+      totalMessages: Number(data && data.totalMessages) || 0,
+      totalEvents: Number(data && data.totalEvents) || 0,
+    };
   },
   listSessions: async (config, workspaceId, options) => {
     const query = workspaceId ? "?workspaceId=" + encodeURIComponent(workspaceId) : "";
@@ -202,7 +251,10 @@ export async function streamTurn(config, sessionId, prompt, {
       record.outputTokens += Number(usage.outputTokens) || 0;
       record.cacheReadTokens += Number(usage.cacheReadTokens) || 0;
     }
-    if (kind === "reasoning" || kind === "tool_call" || kind === "tool_result" || kind === "delta") mark = elapsed;
+    if (kind === "reasoning" || kind === "tool_call" || kind === "tool_result" || kind === "delta") {
+      mark = elapsed;
+      armStall();
+    }
   };
 
   armStall();
@@ -230,18 +282,21 @@ export async function streamTurn(config, sessionId, prompt, {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      armStall();
       buffer += decoder.decode(value, { stream: true });
       let newline = buffer.indexOf("\n");
       while (newline >= 0) {
         const line = buffer.slice(0, newline).replace(/\r$/, "");
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf("\n");
+        if (line === "") {
+          name = null;
+          continue;
+        }
         if (line.startsWith("event:")) {
           name = line.slice(6).trim();
           continue;
         }
-        if (line.startsWith(":")) continue; // ": ping"
+        if (line.startsWith(":")) continue; // ": ping" does not reset the stall timer
         if (!line.startsWith("data:")) continue;
         const payload = line.slice(5).trim();
         if (payload === "" || payload === "[DONE]") continue;
@@ -252,6 +307,7 @@ export async function streamTurn(config, sessionId, prompt, {
           continue;
         }
         const type = data === "done" ? "done" : (name || classify(data));
+        name = null;
         consume({ type, data });
         if (type === "turn_end") {
           outcome = "ok";
@@ -321,4 +377,147 @@ function classify(data) {
   if ("delta" in data) return "delta";
   if ("sessionId" in data) return "connected";
   return "other";
+}
+
+/**
+ * One long-running reflection turn (contract §2.2b): streams the final text back and counts tool
+ * calls. Allows longer deliberation than a subtitle turn (stall 60 s, hard ceiling 240 s).
+ * Returns { ok, text, outcome, errorCode, toolCallCount, totalTurnMs }.
+ */
+export async function streamReflectTurn(config, sessionId, prompt, {
+  stallTimeoutMs = 60000, hardTimeoutMs = 240000, signal = null, onEvent = null,
+} = {}) {
+  const started = performance.now();
+  const parts = [];
+  let outcome = "error";
+  let errorCode = "STREAM_CLOSED";
+  let toolCallCount = 0;
+
+  const controller = new AbortController();
+  if (signal) signal.addEventListener("abort", () => controller.abort(), { once: true });
+  let stallTimer = null;
+  let hardTimer = null;
+  let aborted = null;
+  const armStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      aborted = "STALL_TIMEOUT";
+      controller.abort();
+    }, stallTimeoutMs);
+  };
+  hardTimer = setTimeout(() => {
+    aborted = "HARD_TIMEOUT";
+    controller.abort();
+  }, hardTimeoutMs);
+
+  const consume = (event) => {
+    const elapsed = Math.round(performance.now() - started);
+    event.tMs = elapsed;
+    if (onEvent) onEvent(event);
+    const kind = event.type;
+    if (kind === "delta") {
+      const chunk = event.data && typeof event.data.delta === "string" ? event.data.delta : "";
+      if (chunk) parts.push(chunk);
+    } else if (kind === "tool_call") {
+      toolCallCount++;
+    }
+    if (kind === "reasoning" || kind === "tool_call" || kind === "tool_result" || kind === "delta") {
+      armStall();
+    }
+  };
+
+  armStall();
+  try {
+    const response = await fetch(config.dshBaseUrl.replace(/\/+$/, "") + "/sessions/" + encodeURIComponent(sessionId) + "/prompt-stream", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + config.dshApiKey,
+        "Content-Type": "application/json; charset=utf-8",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({ prompt, mode: "normal" }),
+      signal: controller.signal,
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      if (response.status === 401) throw new HostError("AUTH_401", text.slice(0, 200), 401);
+      const code = looksLikeQuotaExhaustion(text) ? "QUOTA_EXHAUSTED" : "HTTP_" + response.status;
+      throw new HostError(code, text.slice(0, 200), response.status);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let name = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).replace(/\r$/, "");
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+        if (line === "") {
+          name = null;
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          name = line.slice(6).trim();
+          continue;
+        }
+        if (line.startsWith(":")) continue; // ": ping" does not reset the stall timer
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "" || payload === "[DONE]") continue;
+        let data = null;
+        try {
+          data = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        const type = data === "done" ? "done" : (name || classify(data));
+        name = null;
+        consume({ type, data });
+        if (type === "turn_end") {
+          outcome = "ok";
+          errorCode = null;
+        }
+        if (type === "error") {
+          outcome = "error";
+          errorCode = looksLikeQuotaExhaustion(JSON.stringify(data)) ? "QUOTA_EXHAUSTED" : "TURN_ERROR";
+        }
+        if (TERMINAL.has(type)) {
+          try {
+            reader.cancel();
+          } catch {
+            // the stream is over anyway
+          }
+          break;
+        }
+      }
+      if (outcome === "ok" || (errorCode && errorCode !== "STREAM_CLOSED")) break;
+    }
+  } catch (error) {
+    if (error instanceof HostError) {
+      errorCode = error.code;
+    } else if (error && error.name === "AbortError") {
+      errorCode = aborted || "STALL_TIMEOUT";
+      outcome = "timeout";
+    } else {
+      errorCode = "HOST_UNREACHABLE";
+    }
+  } finally {
+    clearTimeout(stallTimer);
+    clearTimeout(hardTimer);
+  }
+  return {
+    ok: outcome === "ok",
+    text: parts.join(""),
+    outcome,
+    errorCode,
+    toolCallCount,
+    totalTurnMs: Math.round(performance.now() - started),
+  };
 }

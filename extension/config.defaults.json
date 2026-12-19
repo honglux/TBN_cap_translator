@@ -22,5 +22,7 @@
   "subtitleRollupRows": 2,
   "sentenceBoundaryEnabled": true,
   "sentenceHoldMs": 2500,
-  "channelLabelsEnabled": true
+  "channelLabelsEnabled": true,
+  "selfIterationEnabled": true,
+  "reflectIntervalDays": 7
 }

@@ -4,7 +4,7 @@
 // session; a new session is created only when no active [TBN-Sub] session exists on the host at all.
 import { MODEL_ID, getPreset } from "../shared/constants.js";
 import { isOwnedSessionTitle, makeSessionTitle } from "../shared/validators.js";
-import { renderHarnessPrompt } from "../shared/harness_render.js";
+import { renderLayeredHarnessPrompt } from "../shared/harness_render.js";
 import { dsh, HostError, providerFor } from "./dsh_client.js";
 
 export const READ_ONLY_PRESET = "read-only";
@@ -24,8 +24,13 @@ export class SessionManager {
     return this.session;
   }
 
-  /** Head Prompt of a preset, rendered with this workspace's absolute paths. */
-  async promptFor(config, preset) {
+  /**
+   * Head Prompt of a preset, rendered with this workspace's absolute paths, then layered (contract
+   * §7.1): L1 protocol core + L2 workspace/prompt_rules.md + L2b workspace/channels/<slug>.md.
+   * The two dynamic files are read through the host (GET /fs/download) and silently ignored when
+   * absent (404), comment-only or over their cap.
+   */
+  async promptFor(config, preset, channelSlug = "") {
     const workspaces = await dsh.workspaces(config);
     const list = Array.isArray(workspaces) ? workspaces : [];
     const chosen = list.find((item) => item.id === config.workspaceId);
@@ -34,9 +39,10 @@ export class SessionManager {
       throw new HostError("WORKSPACE_ERROR",
         `工作区 ${config.workspaceId || "(空)"} 没有路径（${list.length} 个工作区：${list.slice(0, 3).map((item) => item.id).join(", ")}）`);
     }
+    const basePath = workspacePath.replace(/[\\/]+$/, "");
     let bibleAvailable = false;
     try {
-      const entries = await dsh.directoryEntries(config, workspacePath.replace(/[\\/]+$/, "") + "\\bible\\cnvs_en");
+      const entries = await dsh.directoryEntries(config, basePath + "\\bible\\cnvs_en");
       bibleAvailable = Array.isArray(entries) && entries.length > 0;
     } catch {
       bibleAvailable = false; // no visible Bible library: the no-Bible-reference Head Prompt
@@ -44,7 +50,38 @@ export class SessionManager {
     const template = config.customSystemPrompt && config.customSystemPrompt.trim()
       ? config.customSystemPrompt
       : preset.harnessPromptTemplate;
-    return { text: renderHarnessPrompt(template, { workspacePath, bibleAvailable }), workspacePath, bibleAvailable };
+    let promptRules = "";
+    try {
+      const raw = await dsh.readTextFile(config, basePath + "\\prompt_rules.md");
+      if (typeof raw === "string") promptRules = raw;
+    } catch {
+      promptRules = ""; // unreadable right now: keep the L1 (+L2b) prompt without the dynamic layer
+    }
+    const slug = typeof channelSlug === "string" && /^[a-z0-9-]+$/.test(channelSlug) ? channelSlug : "";
+    let channelCard = "";
+    if (slug) {
+      try {
+        const raw = await dsh.readTextFile(config, basePath + "\\channels\\" + slug + ".md");
+        if (typeof raw === "string") channelCard = raw;
+      } catch {
+        channelCard = "";
+      }
+    }
+    const rendered = renderLayeredHarnessPrompt(template, {
+      workspacePath, bibleAvailable, promptRules, channelSlug: slug, channelCard,
+    });
+    return {
+      text: rendered.text,
+      workspacePath,
+      bibleAvailable,
+      promptRulesLength: rendered.promptRulesLength,
+      promptRulesHash: rendered.promptRulesHash,
+      channelSlug: rendered.channelSlug,
+      channelCardLength: rendered.channelCardLength,
+      channelCardHash: rendered.channelCardHash,
+      rejectedRules: rendered.rejectedRules,
+      rejectedChannelCard: rendered.rejectedChannelCard,
+    };
   }
 
   /**
@@ -126,18 +163,24 @@ export class SessionManager {
     if (existing && savedId) {
       // The Head Prompt is rendered with this workspace's paths and decides between the Bible-aware
       // and the §2.1 no-Bible form; knowing which one the session carries is part of its identity.
+      const slug = channelSlug || existing.channelSlug || (this.session && this.session.channelSlug) || "";
       let prompt = null;
       try {
-        prompt = await this.promptFor(config, preset);
+        prompt = await this.promptFor(config, preset, slug);
       } catch {
         prompt = null; // the workspace list is unavailable right now: keep the prompt it already has
       }
       const bibleAvailable = prompt ? prompt.bibleAvailable : Boolean(meta.bibleAvailable);
-      const wanted = fingerprint(preset, config.customSystemPrompt, bibleAvailable);
+      const extras = prompt ? {
+        promptRulesHash: prompt.promptRulesHash,
+        channelSlug: prompt.channelSlug,
+        channelCardHash: prompt.channelCardHash,
+      } : {};
+      const wanted = fingerprint(preset, config.customSystemPrompt, bibleAvailable, extras);
       this.session = {
         sessionId: savedId,
         title: existing.title,
-        channelSlug: existing.channelSlug || channelSlug,
+        channelSlug: slug,
         workspaceId: config.workspaceId,
         presetId: preset.presetId,
         model: MODEL_ID,
@@ -155,18 +198,21 @@ export class SessionManager {
       if (prompt && meta.promptFingerprint !== wanted) {
         await dsh.setSystemPrompt(config, savedId, prompt.text);
         await this.store.saveMeta({ ...meta, promptFingerprint: wanted, systemPromptLength: prompt.text.length,
-          bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath });
+          bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
         this.session.systemPrompt = prompt.text;
       } else if (prompt) {
-        await this.store.saveMeta({ ...meta, bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath });
+        await this.store.saveMeta({ ...meta, bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
       }
       report("online", "");
       return this.session;
     }
 
     this.session = { ...(this.session || {}), lifecycleState: "initializing" };
-    const prompt = await this.promptFor(config, preset);
-    const title = makeSessionTitle(channelSlug || "tbn", new Date(this.now()));
+    const slug = channelSlug || (this.session && this.session.channelSlug) || "";
+    const prompt = await this.promptFor(config, preset, slug);
+    const title = makeSessionTitle(slug || "tbn", new Date(this.now()));
     let created;
     try {
       const provider = await providerFor(config).catch(() => "");
@@ -187,7 +233,7 @@ export class SessionManager {
       this.session = {
         sessionId,
         title,
-        channelSlug: channelSlug || "tbn",
+        channelSlug: slug || "tbn",
         workspaceId: config.workspaceId,
         presetId: preset.presetId,
         model: MODEL_ID,
@@ -203,10 +249,16 @@ export class SessionManager {
       };
       await this.store.save({ activeSessionId: sessionId });
       await this.store.saveMeta({
-        promptFingerprint: fingerprint(preset, config.customSystemPrompt, prompt.bibleAvailable),
+        promptFingerprint: fingerprint(preset, config.customSystemPrompt, prompt.bibleAvailable, {
+          promptRulesHash: prompt.promptRulesHash,
+          channelSlug: prompt.channelSlug,
+          channelCardHash: prompt.channelCardHash,
+        }),
         systemPromptLength: prompt.text.length,
         bibleAvailable: prompt.bibleAvailable,
         workspacePath: prompt.workspacePath,
+        promptRulesLength: prompt.promptRulesLength,
+        promptRulesHash: prompt.promptRulesHash,
         reasoningEffort,
         turnCount: 0,
         compactionCount: 0,
@@ -238,26 +290,36 @@ export class SessionManager {
    * The settings changed while a session is live (preset switch, edited Head Prompt, a Bible library
    * that appeared): apply them to the session that is already running, not only to the next one.
    */
-  async syncRuntime(config) {
+  async syncRuntime(config, channelSlug = "") {
     const session = this.session;
     if (!session || !session.sessionId) return null;
     const preset = getPreset(config.activePresetId) || getPreset("balanced-hq");
     session.reasoningEffort = await this.applyReasoningEffort(config, session.sessionId, preset, {});
     session.presetId = preset.presetId;
+    const slug = channelSlug || session.channelSlug || "";
+    session.channelSlug = slug;
     const meta = (await this.store.loadMeta()) || {};
     let prompt = null;
     try {
-      prompt = await this.promptFor(config, preset);
+      prompt = await this.promptFor(config, preset, slug);
     } catch {
       prompt = null;
     }
     if (prompt) {
-      const wanted = fingerprint(preset, config.customSystemPrompt, prompt.bibleAvailable);
+      const wanted = fingerprint(preset, config.customSystemPrompt, prompt.bibleAvailable, {
+        promptRulesHash: prompt.promptRulesHash,
+        channelSlug: prompt.channelSlug,
+        channelCardHash: prompt.channelCardHash,
+      });
       if (meta.promptFingerprint !== wanted) {
         await dsh.setSystemPrompt(config, session.sessionId, prompt.text);
         session.systemPrompt = prompt.text;
         await this.store.saveMeta({ ...meta, promptFingerprint: wanted, systemPromptLength: prompt.text.length,
-          bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath });
+          bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
+      } else {
+        await this.store.saveMeta({ ...meta, bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
       }
       session.bibleAvailable = prompt.bibleAvailable;
     }
@@ -347,13 +409,19 @@ export class SessionManager {
 
 /**
  * Identifies the Head Prompt a session was bootstrapped with: the preset's template (a preset switch
- * changes the prompt even when the custom text stays empty), the custom text, and whether the local
- * Bible library was visible (a session told "no Bible reference" must be re-prompted when it appears).
+ * changes the prompt even when the custom text stays empty), the custom text, whether the local
+ * Bible library was visible, and the dynamic layer hashes (L2 workspace/prompt_rules.md and L2b
+ * workspace/channels/<slug>.md). Without any dynamic layer the result is unchanged from before.
  */
-export function fingerprint(preset, customPrompt, bibleAvailable = false) {
+export function fingerprint(preset, customPrompt, bibleAvailable = false, extras = {}) {
   const text = customPrompt && customPrompt.trim() ? customPrompt : preset.harnessPromptTemplate;
   let hash = 0;
-  const value = preset.presetId + "\u0000" + (bibleAvailable ? "bible" : "no-bible") + "\u0000" + text;
+  let value = preset.presetId + "\u0000" + (bibleAvailable ? "bible" : "no-bible") + "\u0000" + text;
+  const rulesHash = (extras && extras.promptRulesHash) || "";
+  const cardHash = (extras && extras.channelCardHash) || "";
+  if (rulesHash || cardHash) {
+    value += "\u0000" + rulesHash + "\u0000" + (cardHash ? `${extras.channelSlug || ""}:${cardHash}` : "");
+  }
   for (let n = 0; n < value.length; n++) hash = (hash * 31 + value.charCodeAt(n)) | 0;
   return preset.presetId + ":" + value.length + ":" + (hash >>> 0).toString(16);
 }

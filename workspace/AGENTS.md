@@ -8,6 +8,9 @@
 |---|---|
 | `glossary.md` | 神学术语、人名地名、教会用语的中英对照表 |
 | `programs/tbn_hosts.md` | TBN 常见讲员、节目与口头习惯 |
+| `prompt_rules.md` | L2 跨频道动态规则（由 `[TBN-Reflect]` 反思会话自动维护，硬上限 2400 字符） |
+| `channels/<slug>.md` | L2b/L3 频道专属小抄（按需自动生成，硬上限 1200 字符） |
+| `.reflect_history/` | 反思会话修改文件前的自动备份目录（`YYYY-MM-DD/`，保留旧版供回滚） |
 | `bible/INDEX.md` | 圣经 66 卷索引：卷代码、中英文书卷名、章数、对应文件 |
 | `bible/cnvs_en/` | 《圣经·新译本》简体与英文（KJV）逐节对照，每卷一个文件，每节一行 |
 | `bible/lookup_bible.py` | 可选的快速查经脚本（只读） |
@@ -43,6 +46,13 @@ grep -rni "considered not his own body" bible/cnvs_en/
 ```
 
 要找某一卷的确切文件名，先 `ls bible/cnvs_en/` 或看 `bible/INDEX.md`，不要靠猜。
+
+## 三层提示词与自动反思（说明）
+
+- **L1 协议内核**（不可变）：NDJSON 输出格式、id 覆盖规则与内容安全过滤，由扩展内置。
+- **L2 `prompt_rules.md`**：跨频道通用质量规则，扩展在会话建立/热同步时读取并追加到系统提示词末尾（≤ 2400 字符，超长或仅注释则忽略）。
+- **L2b `channels/<slug>.md`**：当前播放频道的专属小抄（常驻嘉宾、专名、语风）；按 `channelSlug` 读取（≤ 1200 字符），切台时只更新系统提示词尾部。
+- **`[TBN-Reflect]` 周期反思**：独立于实时翻译会话，定期阅读 `[TBN-Sub]` 增量记录，仅在发现重复问题时更新 `prompt_rules.md`、`glossary.md`、`programs/tbn_hosts.md` 或 `channels/<slug>.md`；改动前把原文件备份到 `.reflect_history/<YYYY-MM-DD>/`，绝不触碰 `bible/` 与 `AGENTS.md`。
 
 ## 查经脚本（可选）
 

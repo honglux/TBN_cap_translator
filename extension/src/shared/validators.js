@@ -7,6 +7,7 @@ import {
   MODEL_ID,
   NON_PORTABLE_CONFIG_KEYS,
   REASONING_EFFORTS,
+  REFLECT_SESSION_TITLE_PREFIX,
   SESSION_TITLE_PREFIX,
   SUBTITLE_LAYOUT_MODES,
   SUBTITLE_SIZE_MODES,
@@ -61,6 +62,9 @@ const CONFIG_RULES = Object.freeze({
   displayMode: (value) => (DISPLAY_MODES.includes(value) ? { ok: true, value } : { ok: false, reason: "未知的显示模式" }),
   hudVisible: (value) => (typeof value === "boolean" ? { ok: true, value } : { ok: false, reason: "必须是开关值" }),
   activeSessionId: (value) => (typeof value === "string" && value.length <= 128 ? { ok: true, value } : { ok: false, reason: "过长" }),
+  selfIterationEnabled: (value) => (typeof value === "boolean" ? { ok: true, value } : { ok: false, reason: "必须是开关值" }),
+  reflectIntervalDays: (value) => range(value, 1, 30, true),
+  reflectSessionId: (value) => (typeof value === "string" && value.length <= 128 ? { ok: true, value } : { ok: false, reason: "过长" }),
   maxLagSeconds: (value) => range(value, 10, 120, true),
   overloadSkipSeconds: (value) => range(value, 10, 180, true),
   minHoldMs: (value) => range(value, 1600, 3000, true),
@@ -88,6 +92,7 @@ const CONFIG_RULES = Object.freeze({
 const LABELS = Object.freeze({
   dshBaseUrl: "DSH 服务地址", dshApiKey: "API Key", workspaceId: "翻译工作区", activePresetId: "质量预设",
   displayMode: "显示模式", activeSessionId: "会话 ID", customSystemPrompt: "自定义提示词", enabled: "翻译开关",
+  selfIterationEnabled: "自动反思自迭代", reflectIntervalDays: "反思间隔天数", reflectSessionId: "反思会话 ID",
   hudVisible: "调试面板", maxLagSeconds: "最大延时", overloadSkipSeconds: "过载阈值", minHoldMs: "最短停留时间",
   maxHoldMs: "最长停留时间", msPerChar: "每字阅读时间", idleClearSeconds: "空窗保留秒数",
   strictMinHoldOnTime: "准时字幕完整停留", displayMergeEnabled: "显示层拼接短残句",
@@ -249,3 +254,6 @@ export function makeSessionTitle(channelSlug, date = new Date()) {
 
 /** True only for sessions this extension created (contract §2.2: never delete or alter others). */
 export const isOwnedSessionTitle = (title) => typeof title === "string" && title.startsWith(SESSION_TITLE_PREFIX);
+
+/** True only for the single persistent reflection session (contract §2.2b, never a [TBN-Sub] one). */
+export const isReflectSessionTitle = (title) => typeof title === "string" && title.startsWith(REFLECT_SESSION_TITLE_PREFIX);

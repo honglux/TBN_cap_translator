@@ -246,10 +246,11 @@
     <h2>6. 会话提示词（进阶）</h2>
     <details>
       <summary>自定义 Head Prompt</summary>
-      <p class="hint">留空使用当前预设内置的逐字提示词。自定义时请保留 NDJSON 输出格式要求；保存后新会话生效。</p>
+      <p class="hint">留空使用当前预设内置的逐字提示词。自定义时请保留 NDJSON 输出格式要求；保存后立即热更新到当前会话（无需刷新）。工作区的 prompt_rules.md 与 channels/&lt;频道&gt;.md 会自动追加在末尾。</p>
       <textarea id="customSystemPrompt" spellcheck="false" placeholder="（留空 = 使用预设内置提示词）"></textarea>
       <div class="actions">
         <button id="resetPrompt" class="secondary" type="button">恢复预设</button>
+        <button id="loadDefaultPrompt" class="secondary" type="button">载入当前内置提示词</button>
         <span id="promptState" class="saved"></span>
       </div>
     </details>
@@ -263,6 +264,25 @@
       <button id="importConfig" class="secondary" type="button">导入配置 JSON</button>
       <input id="importConfigFile" type="file" accept=".json,application/json" hidden>
       <span id="configFileState" class="saved"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>8. 自动反思与规则自迭代</h2>
+    <p class="hint">独立的 [TBN-Reflect] 反思会话会定期审阅最近的翻译记录，必要时更新工作区的 prompt_rules.md、术语表、讲员表与频道小抄；不阻塞实时翻译。</p>
+    <label class="check" for="selfIterationEnabled">
+      <input id="selfIterationEnabled" type="checkbox">
+      <span>启用自动反思自迭代<span class="hint">（默认开启；由独立反思会话执行，不影响字幕实时性）</span></span>
+    </label>
+    <div class="row">
+      <div>
+        <label for="reflectIntervalDays">反思间隔（1–30 天）</label>
+        <input id="reflectIntervalDays" type="number" min="1" max="30" step="1">
+      </div>
+    </div>
+    <div class="actions">
+      <button id="runReflectionNow" class="secondary" type="button">立即反思一次</button>
+      <span id="reflectStatus" class="saved"></span>
     </div>
   </section>
 

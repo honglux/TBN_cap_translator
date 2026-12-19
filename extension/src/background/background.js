@@ -11,6 +11,7 @@ import { buildBatchPrompt } from "../shared/harness_render.js";
 import { classifyPlaylistUrl, shouldAdoptPlaylist } from "../engine/hls_poller.js";
 import { dsh, hostHealth, looksLikeQuotaExhaustion, resetProviderCache, streamTurn } from "./dsh_client.js";
 import { SessionManager } from "./session_manager.js";
+import { ReflectManager, createReflectStateStore } from "./reflect_manager.js";
 /** Where the captured playlist of each tab survives a service-worker restart (MV3 unloads it). */
 const PLAYLIST_STORE_KEY = "tbnSubPlaylists";
 
@@ -24,6 +25,9 @@ let turnIndex = 0;
 let healthTimer = null;
 
 const sessions = new SessionManager({ store: configStore });
+const reflectStateStore = typeof chrome !== "undefined" && chrome.storage && chrome.storage.local
+  ? createReflectStateStore(chrome.storage.local) : null;
+const reflect = new ReflectManager({ store: configStore, client: dsh, stateStore: reflectStateStore });
 
 // ---------- playlist capture ----------
 
@@ -233,6 +237,19 @@ async function attachChannel(port, client, channelSlug) {
       post(port, "PLAYLIST_CAPTURED", captured);
     }
     startHealthWatch();
+    // Periodic self-iteration: first attach starts the due clock; when due it runs concurrently in
+    // its own [TBN-Reflect] session (never blocks live [TBN-Sub] translation). Reload the config
+    // after attach because sessions.attach() may just have persisted activeSessionId.
+    reflect.markBaseline()
+      .then(() => configStore.load())
+      .then((fresh) => reflect.maybeRunDue({
+        config: fresh,
+        onRulesUpdated: async () => {
+          const latest = await configStore.load();
+          await applyRuntimeConfig(latest, sessions.current ? sessions.current.channelSlug : "");
+        },
+      }))
+      .catch((error) => console.warn("[TBN-Sub] 反思调度出错", error && error.message ? error.message : error));
   }
 }
 
@@ -243,10 +260,10 @@ async function attachChannel(port, client, channelSlug) {
  * reasoningEffort and the session Head Prompt are pushed through PUT instead of waiting for the next
  * session. Failures are reported, never thrown at the settings page.
  */
-async function applyRuntimeConfig(config) {
+async function applyRuntimeConfig(config, channelSlug = "") {
   if (!sessions.current) return null;
   try {
-    const session = await sessions.syncRuntime(config);
+    const session = await sessions.syncRuntime(config, channelSlug || sessions.current.channelSlug || "");
     if (session) broadcast("SESSION_STATUS", { session, hostState: "online", messageZh: "" });
     return session;
   } catch (error) {
@@ -364,7 +381,10 @@ async function runBatch(port, client, batch, cues, config) {
   let session = sessions.current;
   try {
     const hints = await resolveHints(config, preset, batch).catch(() => []);
-    const prompt = buildBatchPrompt({ presetId: preset.presetId, batchId: batch.batchId, cues, scriptureHints: hints });
+    const prompt = buildBatchPrompt({
+      presetId: preset.presetId, batchId: batch.batchId, cues, scriptureHints: hints,
+      channelSlug: client.channelSlug || "",
+    });
     let result = await streamBatch(port, config, preset, batch, cues, prompt);
     if ((batch.retryCount || 0) === 0 && isRetryable(result.errorCode) && result.outcome !== "ok") {
       ({ result } = await retryBatch(port, client, config, preset, batch, cues, prompt, result));
@@ -565,6 +585,51 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "PRESETS") {
     sendResponse({ ok: true, presets: QUALITY_PRESETS, model: MODEL_ID });
     return false;
+  }
+  if (message.type === "GET_REFLECTION_STATUS") {
+    (async () => {
+      try {
+        const config = await configStore.load();
+        const status = await reflect.status(config);
+        const meta = await configStore.loadMeta().catch(() => null);
+        if (status && status.state && !status.state.promptRulesLength && meta && meta.promptRulesLength > 0) {
+          status.state = {
+            ...status.state,
+            promptRulesLength: meta.promptRulesLength,
+            promptRulesHash: meta.promptRulesHash || "",
+          };
+        }
+        sendResponse({ ok: true, ...status });
+      } catch (error) {
+        sendResponse({ ok: false, errorZh: error && error.message ? error.message : String(error) });
+      }
+    })();
+    return true;
+  }
+  if (message.type === "RUN_REFLECTION_NOW") {
+    (async () => {
+      try {
+        const config = await configStore.load();
+        const result = await reflect.run({
+          config,
+          force: message.payload && message.payload.force !== false,
+          onRulesUpdated: async () => {
+            const fresh = await configStore.load();
+            await applyRuntimeConfig(fresh, sessions.current ? sessions.current.channelSlug : "");
+          },
+        });
+        sendResponse({
+          ok: Boolean(result && result.ok),
+          running: Boolean(result && result.running),
+          skipped: Boolean(result && result.skipped),
+          state: result && result.state,
+          errorZh: result && result.errorZh,
+        });
+      } catch (error) {
+        sendResponse({ ok: false, errorZh: error && error.message ? error.message : String(error) });
+      }
+    })();
+    return true;
   }
   return false;
 });

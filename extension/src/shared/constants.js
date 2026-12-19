@@ -17,6 +17,10 @@ export const DEFAULT_WORKSPACE_TITLE = "TBN-Translator";
 /** Every session the extension owns carries this title prefix (contract §2.2). */
 export const SESSION_TITLE_PREFIX = "[TBN-Sub] ";
 
+/** The single persistent reflection session has its own prefix (contract §2.2b). */
+export const REFLECT_SESSION_TITLE_PREFIX = "[TBN-Reflect] ";
+export const REFLECT_DEFAULT_TITLE = "[TBN-Reflect] TBN-Translator";
+
 export const DISPLAY_MODES = Object.freeze(["zh-only", "bilingual", "en-only"]);
 export const DISPLAY_MODE_LABELS = Object.freeze({
   "zh-only": "纯中文",
@@ -31,7 +35,7 @@ export const SUBTITLE_SIZE_MODES = Object.freeze(["responsive", "fixed"]);
 export const SUBTITLE_LAYOUT_MODES = Object.freeze(["rollup", "popon"]);
 
 /** Settings that only ever live in this browser profile: never exported, imported or shared. */
-export const NON_PORTABLE_CONFIG_KEYS = Object.freeze(["dshApiKey", "activeSessionId", "workspaceId"]);
+export const NON_PORTABLE_CONFIG_KEYS = Object.freeze(["dshApiKey", "activeSessionId", "workspaceId", "reflectSessionId"]);
 
 /** ExtensionConfig defaults (data-model.md §6). */
 export const DEFAULT_CONFIG = Object.freeze({
@@ -43,6 +47,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   displayMode: "zh-only",
   hudVisible: false,
   activeSessionId: "",
+  selfIterationEnabled: true,
+  reflectIntervalDays: 7,
+  reflectSessionId: "",
   maxLagSeconds: 45,
   overloadSkipSeconds: 60,
   minHoldMs: 2000,

@@ -8,7 +8,12 @@ import {
   HEAD_PROMPT_V1,
   NO_BIBLE_WORKSPACE_SECTION,
   QUALITY_FIRST_THINKING_SECTION,
+  REFLECT_HEAD_PROMPT,
 } from "./harness_prompts.js";
+
+/** Quality-first caps for the two dynamic prompt layers (contract §7.1). */
+export const PROMPT_RULES_MAX_CHARS = 2400;
+export const CHANNEL_CARD_MAX_CHARS = 1200;
 
 /** Prompt variants of contracts/ndjson-translation-protocol.md §2–§3. */
 export const PROMPT_VARIANTS = Object.freeze({
@@ -103,9 +108,83 @@ export function renderHarnessPrompt(template, { workspacePath, bibleAvailable })
   return text.split("{{WORKSPACE_PATH}}").join(stripTrailingSeparator(workspacePath));
 }
 
-/** The 1-line reminder that opens every batch prompt (contract §4). */
-export function tailReminder(presetId, batchId) {
-  return `[BATCH ${batchId} | ${TAIL_RULE[presetId] || "仅按会话规则翻译"} | 仅输出NDJSON]`;
+/**
+ * Stable 8-character lower-case hex fingerprint of a string (the empty string stays empty).
+ * Used for prompt-cache identity of the L2 / L2b layers (contract §7.1).
+ */
+export function shortHash(text) {
+  const value = String(text ?? "");
+  if (!value) return "";
+  let hash = 0x811c9dc5;
+  for (let n = 0; n < value.length; n++) {
+    hash ^= value.charCodeAt(n);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * Clean one dynamic rules/card file: drop a UTF-8 BOM and HTML comments, trim, treat a file that
+ * holds only headings as empty, and reject anything over `maxChars`.
+ * Returns { text, rejected, reason: "ok" | "empty" | "too_long" }.
+ */
+export function sanitizeRulesBlock(rawText, maxChars) {
+  let text = String(rawText ?? "");
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  text = text.replace(/<!--[\s\S]*?-->/g, "").replace(/\r\n/g, "\n").trim();
+  const substantive = text.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  if (!text || !substantive.length) return { text: "", rejected: false, reason: "empty" };
+  if (text.length > maxChars) return { text: "", rejected: true, reason: "too_long" };
+  return { text, rejected: false, reason: "ok" };
+}
+
+const CHANNEL_SLUG = /^[a-z0-9-]+$/;
+
+/**
+ * The 3-layer system prompt of a [TBN-Sub] session (contract §7.1):
+ *   L1 immutable protocol core → L2 workspace/prompt_rules.md → L2b workspace/channels/<slug>.md.
+ * Layers are appended at the bottom so switching channels changes only the tail of the prefix cache.
+ */
+export function renderLayeredHarnessPrompt(template, {
+  workspacePath, bibleAvailable, promptRules = "", channelSlug = "", channelCard = "",
+} = {}) {
+  let text = renderHarnessPrompt(template, { workspacePath, bibleAvailable });
+  const rules = sanitizeRulesBlock(promptRules, PROMPT_RULES_MAX_CHARS);
+  if (rules.text) {
+    text += "\n\n# 动态迭代规则（工作区补充，不得违反上方 NDJSON 输出协议）\n" + rules.text;
+  }
+  const slug = typeof channelSlug === "string" && CHANNEL_SLUG.test(channelSlug) ? channelSlug : "";
+  const card = slug ? sanitizeRulesBlock(channelCard, CHANNEL_CARD_MAX_CHARS)
+    : { text: "", rejected: false, reason: "empty" };
+  if (slug && card.text) {
+    text += "\n\n# 当前频道参考（" + slug + "）\n" + card.text;
+  }
+  return {
+    text,
+    promptRulesLength: rules.text.length,
+    promptRulesHash: shortHash(rules.text),
+    channelSlug: slug,
+    channelCardLength: card.text.length,
+    channelCardHash: shortHash(card.text),
+    rejectedRules: Boolean(rules.rejected),
+    rejectedChannelCard: Boolean(card.rejected),
+  };
+}
+
+/** The verbatim reflection Head Prompt (contract §7.2) with the workspace path filled in. */
+export function renderReflectPrompt(workspacePath) {
+  const stripped = stripTrailingSeparator(String(workspacePath || ""));
+  if (!stripped.trim()) throw new Error("WORKSPACE_PATH_UNRESOLVED");
+  return REFLECT_HEAD_PROMPT.split("{{WORKSPACE_PATH}}").join(stripped);
+}
+
+/** The 1-line reminder that opens every batch prompt (contract §4). Only live turns tag the channel. */
+export function tailReminder(presetId, batchId, channelSlug = "") {
+  const rule = TAIL_RULE[presetId] || "仅按会话规则翻译";
+  const slug = typeof channelSlug === "string" ? channelSlug.trim() : "";
+  return slug
+    ? `[BATCH ${batchId} | 频道:${slug} | ${rule} | 仅输出NDJSON]`
+    : `[BATCH ${batchId} | ${rule} | 仅输出NDJSON]`;
 }
 
 /** One caption as the model reads it: rows of a two-line caption are joined with one space. */
@@ -120,8 +199,8 @@ export function formatScriptureHint(hint) {
 }
 
 /** The complete user prompt of one translation batch (contract §4). */
-export function buildBatchPrompt({ presetId, batchId, cues, scriptureHints = [] }) {
-  const lines = [tailReminder(presetId, batchId)];
+export function buildBatchPrompt({ presetId, batchId, cues, scriptureHints = [], channelSlug = "" }) {
+  const lines = [tailReminder(presetId, batchId, channelSlug)];
   if (scriptureHints.length) {
     lines.push("[SCRIPTURE_HINTS]", ...scriptureHints.map(formatScriptureHint), "[/SCRIPTURE_HINTS]");
   }

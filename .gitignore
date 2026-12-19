@@ -21,6 +21,9 @@ docs/dsh_api.txt
 # --- Local copyrighted Bible texts (personal workspace only) ---
 workspace/bible/
 
+# --- Reflection backups (kept local, tracked user state only) ---
+workspace/.reflect_history/
+
 # --- Build outputs, recordings & generated exports ---
 dist/
 captions/

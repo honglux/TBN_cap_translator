@@ -10,12 +10,13 @@ const FIELDS = [
   "subtitleSizeMode", "subtitleFontScale", "subtitleFontSizePx",
   "subtitleBackdropOpacity", "subtitleLineHeight", "subtitleBottomMarginPct",
   "maxLagSeconds", "overloadSkipSeconds", "minHoldMs", "maxHoldMs", "msPerChar", "idleClearSeconds",
-  "sentenceHoldMs", "displayMergeMaxChars", "displayMergeShortThreshold", "customSystemPrompt",
+  "sentenceHoldMs", "displayMergeMaxChars", "displayMergeShortThreshold", "reflectIntervalDays",
+  "customSystemPrompt",
 ];
 const NUMBER_FIELDS = new Set(["subtitleRollupRows", "subtitleFontScale", "subtitleFontSizePx", "subtitleBackdropOpacity", "subtitleLineHeight",
   "subtitleBottomMarginPct", "maxLagSeconds", "overloadSkipSeconds", "minHoldMs", "maxHoldMs", "msPerChar",
-  "idleClearSeconds", "sentenceHoldMs", "displayMergeMaxChars", "displayMergeShortThreshold"]);
-const BOOL_FIELDS = new Set(["enabled", "strictMinHoldOnTime", "displayMergeEnabled", "sentenceBoundaryEnabled", "channelLabelsEnabled"]);
+  "idleClearSeconds", "sentenceHoldMs", "displayMergeMaxChars", "displayMergeShortThreshold", "reflectIntervalDays"]);
+const BOOL_FIELDS = new Set(["enabled", "strictMinHoldOnTime", "displayMergeEnabled", "sentenceBoundaryEnabled", "channelLabelsEnabled", "selfIterationEnabled"]);
 
 const $ = (id) => document.getElementById(id);
 
@@ -284,6 +285,84 @@ async function importConfig(file) {
   setTimeout(() => setFileState(""), 6000);
 }
 
+// ---------- periodic reflection status & manual trigger ----------
+
+const REFLECT_OUTCOME_LABELS = Object.freeze({
+  idle: "未运行",
+  running: "运行中",
+  updated: "已更新规则",
+  "no-change": "无需改动",
+  "skipped-empty": "跳过（新记录不足）",
+  error: "失败",
+});
+
+function formatReflectTime(ms) {
+  if (!ms) return "尚未记录";
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return String(ms);
+  }
+}
+
+function renderReflectStatus(response) {
+  const element = $("reflectStatus");
+  if (!element) return;
+  if (!response || !response.ok) {
+    element.textContent = "状态读取失败：" + ((response && response.errorZh) || "无响应");
+    return;
+  }
+  const state = response.state || {};
+  const parts = [];
+  if (response.running) {
+    parts.push("状态：正在后台反思中…");
+  } else if (state.lastOutcome === "idle") {
+    parts.push("上次反思：尚未执行");
+    if (response.nextDueAtMs) parts.push("计划首次反思：" + formatReflectTime(response.nextDueAtMs));
+  } else {
+    parts.push("上次反思：" + formatReflectTime(state.lastReflectAtMs));
+    parts.push("结果：" + (REFLECT_OUTCOME_LABELS[state.lastOutcome] || state.lastOutcome || "—"));
+    if (response.nextDueAtMs) parts.push("下次到期：" + formatReflectTime(response.nextDueAtMs));
+  }
+  parts.push("审阅至 seq " + (state.lastReflectedSeq || 0));
+  parts.push("prompt_rules.md " + (state.promptRulesLength || 0) + " 字");
+  let text = parts.join(" ｜ ");
+  if (state.lastSummaryZh) text += " ｜ " + state.lastSummaryZh;
+  if (Array.isArray(state.lastUpdatedFiles) && state.lastUpdatedFiles.length) {
+    text += " ｜ 更新文件：" + state.lastUpdatedFiles.join("、");
+  }
+  element.textContent = text;
+}
+
+async function refreshReflectionStatus() {
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "GET_REFLECTION_STATUS", payload: {} });
+    renderReflectStatus(response);
+  } catch (error) {
+    renderReflectStatus({ ok: false, errorZh: String(error && error.message ? error.message : error) });
+  }
+}
+
+async function runReflectionNow() {
+  const element = $("reflectStatus");
+  const button = $("runReflectionNow");
+  if (button) button.disabled = true;
+  if (element) element.textContent = "正在反思（可能需要几分钟）…";
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "RUN_REFLECTION_NOW", payload: { force: true } });
+    await refreshReflectionStatus();
+    if (response && response.running && element) {
+      element.textContent = "后台正在反思中，请稍候…";
+    } else if (response && !response.ok && response.errorZh && element) {
+      element.textContent = "反思未完成：" + response.errorZh;
+    }
+  } catch (error) {
+    if (element) element.textContent = "反思请求失败：" + String(error && error.message ? error.message : error);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function main() {
   const config = await configStore.load();
   fillPresets(config.activePresetId);
@@ -301,6 +380,13 @@ async function main() {
     $("customSystemPrompt").value = "";
     $("promptState").textContent = "已恢复（保存后生效）";
   });
+  $("loadDefaultPrompt").addEventListener("click", () => {
+    const preset = getPreset($("activePresetId").value);
+    if (!preset) return;
+    $("customSystemPrompt").value = preset.harnessPromptTemplate;
+    $("promptState").textContent = "已载入「" + (PRESET_LABELS[preset.presetId] || preset.presetId) + "」内置提示词（保存后生效）";
+  });
+  $("runReflectionNow").addEventListener("click", () => runReflectionNow());
   $("workspaceId").addEventListener("change", () => updateWorkspacePath(lastWorkspaces));
   $("enabled").addEventListener("change", () => toggleMasterService());
   $("subtitleSizeMode").addEventListener("change", () => updateSizeModeHints());
@@ -337,6 +423,7 @@ async function main() {
 
   // A saved API key is enough to list workspaces without pressing "测试连接" again.
   if (config.dshApiKey) testConnection().catch(() => {});
+  refreshReflectionStatus().catch(() => {});
 }
 
 main().catch((error) => console.error("[TBN-Sub] 设置页出错", error));
