@@ -23,6 +23,7 @@ TBN（Trinity Broadcasting Network）的节目以讲道、敬拜、访谈和见�
 | Matt Hagee | 马特·哈吉 | 约翰·哈吉之子 |
 | Jonathan Cahn | 乔纳森·卡恩 | 《哈拿尼雅之约》等作者 |
 | Joseph Prince | 约瑟·普林斯 | 新造教会（新加坡） |
+| Creflo Dollar | 克雷弗洛·多拉 | World Changers Church International；恩典信息讲员，字幕中也作 Dr. Dollar（多拉博士） |
 | Brian Houston | 布莱恩·休斯顿 | Hillsong |
 | Carl Lentz | 卡尔·伦茨 | |
 | Craig Groeschel | 克雷格·格罗舍尔 | Life.Church |
@@ -63,6 +64,7 @@ TBN（Trinity Broadcasting Network）的节目以讲道、敬拜、访谈和见�
 | The Chosen | 《被拣选的人》 |
 | Drive Thru History | Drive Thru History |
 | Woman of Faith / Women of Faith | Women of Faith |
+| Hagee Ministries | 哈吉事工 |
 | TBN Teaching & Worship | TBN 教导与敬拜频道 |
 
 ## 口头习惯与译法

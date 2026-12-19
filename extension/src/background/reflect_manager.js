@@ -97,21 +97,31 @@ export function isReflectionDue(config, state, nowMs = Date.now()) {
 }
 
 /** Plain text of a history message content (string, array of parts, or { text }). */
+function stripSystemReminders(text) {
+  return String(text ?? "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>\s*/gi, "").trim();
+}
+
+/** DSH 0.2/0.3 injects synthetic user messages (clock samples, policy changes) between turns. */
+function isSyntheticHostUserMessage(text) {
+  return /^(?:Time sampled while preparing turn\b|The user changed the approval policy\b)/i.test(text);
+}
+
 function messageText(content) {
-  if (typeof content === "string") return content.trim();
+  if (typeof content === "string") return stripSystemReminders(content);
   if (Array.isArray(content)) {
-    return content.map((part) => {
+    return stripSystemReminders(content.map((part) => {
       if (typeof part === "string") return part;
       return part && typeof part.text === "string" ? part.text : "";
-    }).filter(Boolean).join("\n").trim();
+    }).filter(Boolean).join("\n"));
   }
-  if (content && typeof content.text === "string") return content.text.trim();
+  if (content && typeof content.text === "string") return stripSystemReminders(content.text);
   return "";
 }
 
 /**
  * Messages with seq > afterSeq → paired turns [{ startSeq, endSeq, user, assistant }] and the
- * highest seq seen. Non user/assistant messages still advance maxSeq so they are not re-read.
+ * highest seq seen. Non user/assistant messages and DSH synthetic reminders still advance maxSeq
+ * so they are not re-read, and never split a real user [BATCH] from its assistant reply.
  */
 export function extractNewTurns(messages, afterSeq = 0) {
   const list = Array.isArray(messages) ? [...messages] : [];
@@ -133,6 +143,7 @@ export function extractNewTurns(messages, afterSeq = 0) {
     const text = messageText(message.content);
     if (!text) continue;
     if (role === "user") {
+      if (isSyntheticHostUserMessage(text)) continue;
       flush();
       current = { startSeq: seq, endSeq: seq, user: text, assistant: "" };
     } else if (!current) {
@@ -358,7 +369,26 @@ export class ReflectManager {
         if (applied && applied.applied === false) throw new Error("SYSTEM_PROMPT_NOT_APPLIED");
       }
       if (storedEffort !== REFLECT_REASONING_EFFORT) {
-        await this.client.updateSession(config, sessionId, { reasoningEffort: REFLECT_REASONING_EFFORT });
+        const updateWithModel = async () => {
+          const provider = await Promise.resolve(this.resolveProvider(config)).catch(() => "");
+          return this.client.updateSession(config, sessionId, {
+            ...(provider ? { provider, model: MODEL_ID } : {}),
+            reasoningEffort: REFLECT_REASONING_EFFORT,
+          });
+        };
+        if (session.model === null) {
+          await updateWithModel();
+        } else {
+          try {
+            await this.client.updateSession(config, sessionId, { reasoningEffort: REFLECT_REASONING_EFFORT });
+          } catch (error) {
+            if (error && (error.code === "HTTP_400" || error.status === 400)) {
+              await updateWithModel();
+            } else {
+              throw error;
+            }
+          }
+        }
       }
       await this.client.setPermission(config, sessionId, REFLECT_PERMISSION_PRESET);
       if (config.reflectSessionId !== sessionId) await this.store.save({ reflectSessionId: sessionId });

@@ -177,6 +177,7 @@ export class SessionManager {
         channelCardHash: prompt.channelCardHash,
       } : {};
       const wanted = fingerprint(preset, config.customSystemPrompt, bibleAvailable, extras);
+      const reasoningEffort = await this.applyReasoningEffort(config, savedId, preset, existing);
       this.session = {
         sessionId: savedId,
         title: existing.title,
@@ -184,7 +185,7 @@ export class SessionManager {
         workspaceId: config.workspaceId,
         presetId: preset.presetId,
         model: MODEL_ID,
-        reasoningEffort: preset.reasoningEffort,
+        reasoningEffort,
         permissionMode: READ_ONLY_PRESET,
         systemPrompt: "",
         bibleAvailable,
@@ -194,7 +195,6 @@ export class SessionManager {
         createdAtMs: existing.createdAt || this.now(),
         lastActiveAtMs: this.now(),
       };
-      this.session.reasoningEffort = await this.applyReasoningEffort(config, savedId, preset, existing);
       if (prompt && meta.promptFingerprint !== wanted) {
         await dsh.setSystemPrompt(config, savedId, prompt.text);
         await this.store.saveMeta({ ...meta, promptFingerprint: wanted, systemPromptLength: prompt.text.length,
@@ -277,11 +277,34 @@ export class SessionManager {
   /**
    * Make sure the session runs the preset's reasoning effort. GET /sessions/{id} reports what the host
    * really stored, so an unchanged session costs nothing; a changed one is updated through PUT.
+   * Cold sessions on DSH 0.3.x report `model: null` and reject effort-only PUTs with 400
+   * NO_MODEL_SELECTION, so we pass provider + model alongside reasoningEffort whenever model is unset.
    */
   async applyReasoningEffort(config, sessionId, preset, existing) {
     const stored = existing && existing.model ? existing.model.reasoningEffort : "";
     if (stored === preset.reasoningEffort) return preset.reasoningEffort;
-    const updated = await dsh.updateSession(config, sessionId, { reasoningEffort: preset.reasoningEffort });
+    const cold = existing && existing.model === null;
+    const withModel = async () => {
+      const provider = await providerFor(config).catch(() => "");
+      return dsh.updateSession(config, sessionId, {
+        ...(provider ? { provider, model: MODEL_ID } : {}),
+        reasoningEffort: preset.reasoningEffort,
+      });
+    };
+    let updated;
+    if (cold) {
+      updated = await withModel();
+    } else {
+      try {
+        updated = await dsh.updateSession(config, sessionId, { reasoningEffort: preset.reasoningEffort });
+      } catch (error) {
+        if (error && (error.code === "HTTP_400" || error.status === 400)) {
+          updated = await withModel();
+        } else {
+          throw error;
+        }
+      }
+    }
     const applied = updated && updated.model && updated.model.selected ? updated.model.selected.reasoningEffort : "";
     return applied || preset.reasoningEffort;
   }
