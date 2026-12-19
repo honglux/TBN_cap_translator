@@ -11,6 +11,7 @@ import { CoalescingQueue } from "../engine/coalescing_queue.js";
 import {
   HlsPoller, classifyPlaylistUrl, lowestRendition, parseMasterPlaylist, shouldAdoptPlaylist,
 } from "../engine/hls_poller.js";
+import { VodController } from "../engine/vod_controller.js";
 import { StreamCueDecoder } from "../decoder/cea608_decoder.js";
 import { StreamVttDecoder } from "../decoder/vtt_parser.js";
 import { OverlayUi } from "./overlay_ui.js";
@@ -20,6 +21,9 @@ const WORKER_URL = "src/decoder/decoder_worker.js";
 const TICK_MS = 200;
 const ANCHOR_OFFSETS = 9; // recent anchors averaged into the pts → wall-clock estimate
 const OVERLOAD_REPORT_MS = 15000; // one overload_skip log entry per stretch of falling behind, not one per cue
+/** An episode is only called caption-less once it has been playing this long without any track. */
+const NO_CAPTIONS_GRACE_MS = 2500;
+const VOD_KINDS = Object.freeze(["vod-vtt", "vod-vtt-hls"]);
 
 const normalize = (text) => String(text || "").split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
 
@@ -63,6 +67,22 @@ export class PageTranslator {
     this.hasChineseOutput = false; // native captions are hidden only after the first Chinese line
     this.overloadReportedAtMs = 0; // when the last overload_skip entry went to the runtime logs
     this.overloadSkipped = 0; // cues skipped since then, reported with the next entry
+    // What is playing. A live channel keeps the pipeline above; an on-demand episode (research R20,
+    // FR-026/FR-027) has its own below it, and the two never share a stream.
+    this.mediaMode = "live"; // "live" | "vod"
+    this.mediaId = "";
+    this.adPlaying = false;
+    this.hasCaptionTrack = false;
+    this.durationSec = 0;
+    this.vodCaptionUrl = ""; // the English sidecar the player's own playlist item names
+    this.vodTracksReady = false;
+    this.vod = null; // VodController of the episode being watched
+    this.vodTrack = null; // { url, kind } it was started from
+    this.vodLine = null; // what it last drew
+    this.vodNoCaptions = ""; // "" | "no-caption-track" | "empty-track", once per episode
+    this.noCaptionsSinceMs = 0; // when the episode was first seen playing without any caption track
+    this.positionMs = null; // the episode's last reported position…
+    this.positionAtMs = 0; // …and when it was reported (it moves on by the wall clock in between)
     this.setStatus("准备中", false);
   }
 
@@ -88,6 +108,7 @@ export class PageTranslator {
       const message = event.data;
       if (!message || message.source !== "tbn-sub-main") return;
       if (message.type === "PLAYER_STATE") this.onPlayerState(message.payload);
+      if (message.type === "PLAYER_TIME") this.onPlayerTime(message.payload);
       if (message.type === "PLAYLIST_FALLBACK_URL") this.onPlaylist(message.payload);
     });
     window.postMessage({ source: "tbn-sub-content", type: "REQUEST_PLAYER_STATE" }, "*");
@@ -148,6 +169,7 @@ export class PageTranslator {
           sentenceHoldMs: Number.isInteger(config.sentenceHoldMs) ? config.sentenceHoldMs : 2500,
         });
       }
+      if (this.vod) this.configureVod(this.vod);
       if (config.enabled && !wasEnabled) {
         this.watchPage();
         window.postMessage({ source: "tbn-sub-content", type: "REQUEST_PLAYER_STATE" }, "*");
@@ -182,25 +204,75 @@ export class PageTranslator {
       if (this.active) this.detach("nav-away");
       return;
     }
+    // What is playing now. A player that has not loaded an item yet says "unknown" (between two
+    // episodes, for instance): the page keeps the mode it had until the player says otherwise — it
+    // is not playing then, so nothing attaches on that word.
+    const nextMode = state.mediaMode === "vod" ? "vod" : state.mediaMode === "live" ? "live" : this.mediaMode;
     const nextSlug = state.channelSlug || this.channelSlug;
-    if (this.channelSlug && nextSlug !== this.channelSlug) {
+    const nextMediaId = String(state.mediaId || "");
+    // Another episode of the same series page, or a switch between a live channel and an on-demand
+    // item: the previous one's stream (and its whole timeline) goes before the new one attaches.
+    // Two live items keep the rule they always had: only a change of channel is a switch.
+    const otherEpisode = this.active && nextMode === "vod" && this.mediaMode === "vod" && Boolean(nextMediaId)
+      && nextMediaId !== this.mediaId;
+    const otherMode = this.active && nextMode !== this.mediaMode;
+    if ((this.channelSlug && nextSlug !== this.channelSlug) || otherEpisode || otherMode) {
       // Same-tab channel switch: drop the previous channel's stream before attaching the new one.
       if (this.active) this.detach("channel-switch");
       this.playlistByChannel.delete(this.channelSlug);
     }
+    this.mediaMode = nextMode;
+    this.mediaId = nextMediaId;
+    this.adPlaying = Boolean(state.adPlaying);
+    this.hasCaptionTrack = Boolean(state.hasCaptionTrack);
+    this.durationSec = Number(state.durationSec) > 0 ? Number(state.durationSec) : 0;
+    this.vodCaptionUrl = nextMode === "vod" ? String(state.vodCaptionUrl || "") : "";
+    this.vodTracksReady = nextMode === "vod" ? Boolean(state.vodTracksReady) : false;
     this.channelSlug = nextSlug;
     this.lastPlayerState = state.state || "";
     const host = document.querySelector(".jwplayer");
     if (!host) return;
     this.ui.mount(host);
-    this.observeAnchors(host);
+    // The native caption line is the live pipeline's playback anchor; an episode needs no anchor.
+    if (nextMode !== "vod") this.observeAnchors(host);
+    else this.disconnectAnchorObserver();
     if (this.engine) this.engine.setPaused(state.state !== "playing");
     this.applyPlaybackState();
     if (state.state === "playing" && this.config.enabled && !this.active && !this.attaching) this.attach();
+    // The player's playlist item named the episode's captions a moment after the attach: start them.
+    if (nextMode === "vod" && this.active && !this.vod && !this.attaching) this.startVod();
     if ((!state.hasCaptionTrack || !state.captionsActive) && this.config && this.config.enabled) {
       window.postMessage({ source: "tbn-sub-content", type: "ENSURE_CAPTIONS_ON" }, "*");
     }
     this.ui.setState(this.barState());
+  }
+
+  /**
+   * Where the episode is, four times a second while it plays and at once on a seek (contract §1,
+   * PLAYER_TIME). On-demand only: a live stream has no position to follow.
+   */
+  onPlayerTime(payload) {
+    if (this.mediaMode !== "vod" || !payload) return;
+    const positionSec = Number(payload.positionSec);
+    if (!Number.isFinite(positionSec) || positionSec < 0) return;
+    if (payload.mediaId && this.mediaId && payload.mediaId !== this.mediaId) return; // a late report of another episode
+    const adPlaying = Boolean(payload.adPlaying);
+    // During an ad the player reports the ad's own clock: none of it is where the episode is.
+    if (adPlaying && !payload.seeked) return;
+    const seeked = Boolean(payload.seeked);
+    this.adPlaying = adPlaying;
+    this.positionMs = Math.round(positionSec * 1000);
+    this.positionAtMs = Date.now();
+    if (this.vod) this.vod.update(this.positionMs, { playing: this.isPlaying() && !adPlaying, adPlaying, seeked });
+    if (this.active) this.paint();
+  }
+
+  /** The episode's position right now: the last one reported plus the wall time since (while playing). */
+  vodPositionMs() {
+    if (this.positionMs === null) return null;
+    if (!this.isPlaying() || this.adPlaying) return this.positionMs;
+    const endMs = this.durationSec > 0 ? this.durationSec * 1000 : Infinity;
+    return Math.min(endMs, this.positionMs + (Date.now() - this.positionAtMs));
   }
 
   /** True while the player is actually playing (a paused broadcast must cost nothing). */
@@ -226,6 +298,8 @@ export class PageTranslator {
       if (playing) this.queue.resume();
       else this.queue.pause();
     }
+    // An episode has neither poller nor queue: its timeline is told whether the picture moves.
+    if (this.vod) this.vod.update(this.positionMs, { playing: playing && !this.adPlaying, adPlaying: this.adPlaying });
   }
 
   /** Resume the stream where the picture is: a longer pause skips the segments nobody watched. */
@@ -241,6 +315,17 @@ export class PageTranslator {
       return;
     }
     poller.start();
+  }
+
+  disconnectAnchorObserver() {
+    if (!this.anchorObserver) return;
+    try {
+      this.anchorObserver.observer.disconnect();
+    } catch {
+      // already disconnected
+    }
+    this.anchorObserver = null;
+    this.lastAnchorText = "";
   }
 
   /** Watch the native caption line: it is the moment the picture reaches a cue (the anchor). */
@@ -303,8 +388,15 @@ export class PageTranslator {
         return;
       }
       this.connectPort();
-      this.startDecoder();
-      this.startPacing();
+      if (this.mediaMode === "vod") {
+        // An episode's whole track exists up front: nothing to decode, nothing to pace,
+        // but the display tick still drives position advancement, rewind redraws and no-captions checks.
+        this.stopVod();
+        this.ensureTickTimer();
+      } else {
+        this.startDecoder();
+        this.startPacing();
+      }
       // Cues decoded in the first moments come from the window the picture has already played (the
       // stream leads by ~17 s). They were never on screen while the extension was attached, so they
       // are marked and left out instead of pushing every later cue behind them.
@@ -315,6 +407,9 @@ export class PageTranslator {
       this.port.postMessage({ type: "ATTACH_CHANNEL", payload: { channelSlug: this.channelSlug } });
       this.active = true;
       this.applyPlaybackState();
+      // An episode's captions are named by the player's own playlist item (contract §1): start from
+      // them first; a track that only a network request reveals follows through onPlaylist().
+      if (this.mediaMode === "vod") this.startVod();
       // Ask the page's own sniffer for the playlist it already saw, and start from the cached one at
       // once: after a reload, a worker restart or a port reconnect there is nothing to wait for.
       window.postMessage({ source: "tbn-sub-content", type: "REQUEST_PLAYLIST_URL" }, "*");
@@ -331,6 +426,9 @@ export class PageTranslator {
     this.active = false;
     this.masterResolveToken += 1; // an in-flight master fetch must not revive this stream
     this.hasChineseOutput = false;
+    this.stopTickTimer();
+    this.disconnectAnchorObserver();
+    this.stopVod(); // the episode's timeline and cache go with it; nothing more is sent for it
     if (this.poller) {
       this.poller.stop();
       this.poller = null;
@@ -398,6 +496,7 @@ export class PageTranslator {
       case "SESSION_STATUS":
         this.hostState = payload.hostState || "offline";
         this.sessionId = payload.session ? payload.session.sessionId : "";
+        if (this.vod) this.vod.setSession(this.sessionId);
         this.setStatus(this.statusForHost(payload.hostState), payload.hostState !== "online");
         if (payload.messageZh) this.ui.notify(payload.messageZh, 5);
         break;
@@ -406,7 +505,8 @@ export class PageTranslator {
         if (this.queue && payload.batchId) this.queue.markStreaming(payload.batchId);
         break;
       case "CUE_TRANSLATED":
-        this.onTranslatedCue(payload.translatedCue);
+        // `batchId` lets an episode drop a cue that is still streaming for a batch of another one.
+        this.onTranslatedCue(payload.translatedCue, payload.batchId);
         break;
       case "BATCH_FINISHED":
         this.onBatchFinished(payload);
@@ -420,7 +520,10 @@ export class PageTranslator {
   }
 
   statusForHost(state) {
-    if (state === "online") return this.sessionId ? "已连接" : "准备中";
+    if (state === "online") {
+      if (this.vodNoCaptions) return "无英文字幕";
+      return this.sessionId ? "已连接" : "准备中";
+    }
     return state === "auth-error" ? "Key 无效" : state === "workspace-error" ? "工作区错误" : "离线";
   }
 
@@ -429,10 +532,14 @@ export class PageTranslator {
   /** Payload from the sniffer / worker: { lowestUrl, variantUrl, kind, source } or a plain URL string. */
   normalizePlaylist(payload, variantUrl) {
     if (payload && typeof payload === "object") {
-      const raw = payload.variantUrl || payload.lowestUrl || payload.playlistUrl;
+      // Keep an already-resolved media/subtitle URL (`lowestUrl` or `playlistUrl`) ahead of its
+      // master `variantUrl`: re-normalizing a cached descriptor inside attach() must never replace
+      // a resolved `.webvtt.m3u8` (or MediaTailor-wrapped `5.m3u8`) with its master manifest.
+      const direct = payload.lowestUrl || payload.playlistUrl || "";
+      const raw = payload.variantUrl || direct;
       if (!raw) return null;
-      const classified = classifyPlaylistUrl(raw) || classifyPlaylistUrl(payload.lowestUrl || "");
-      const lowest = payload.lowestUrl || (classified && classified.playlistUrl) || raw;
+      const classified = classifyPlaylistUrl(direct) || classifyPlaylistUrl(raw);
+      const lowest = direct || (classified && classified.playlistUrl) || raw;
       return {
         kind: payload.kind || (classified && classified.kind) || "cea608",
         source: payload.source || (classified && classified.source) || "",
@@ -450,9 +557,18 @@ export class PageTranslator {
   onPlaylist(payload, variantUrl) {
     const info = this.normalizePlaylist(payload, variantUrl);
     if (!info) return;
+    // Live and on-demand never share a stream: a live channel ignores the captions of an on-demand
+    // item (a pre-roll's, say), and an episode ignores every live playlist the page still asks for.
+    const vod = VOD_KINDS.includes(info.kind);
+    if (vod !== (this.mediaMode === "vod")) return;
     this.lastPlaylist = info;
     this.lastPlaylistUrl = info.playlistUrl;
     if (this.channelSlug) this.playlistByChannel.set(this.channelSlug, info);
+    if (vod) {
+      // The track the player's own playlist item did not name: a request on the page revealed it.
+      if (this.active && !this.vod) this.startVod(info);
+      return;
+    }
     if (info.kind === "master") {
       if (info.source === "mediatailor") return; // never fetch a MediaTailor master (R2 same-session rule)
       this.resolveMaster(info);
@@ -492,6 +608,11 @@ export class PageTranslator {
   /** Start polling a caption media playlist: CEA-608 .ts (Worker / StreamCueDecoder) or WebVTT .vtt. */
   startStreamPoller(info) {
     if (!info || !info.playlistUrl) return;
+    // An on-demand track is never polled like a live playlist, whatever mode the page happens to be in.
+    if (VOD_KINDS.includes(info.kind)) {
+      if (this.mediaMode === "vod" && this.active && !this.vod) this.startVod(info);
+      return;
+    }
     const same = this.poller && this.poller.playlistUrl === info.playlistUrl
       && this.activeStream && this.activeStream.kind === info.kind && this.activeStream.source === info.source;
     if (same) {
@@ -630,8 +751,22 @@ export class PageTranslator {
 
   // ---------- translation ----------
 
+  ensureTickTimer() {
+    if (this.tickTimer) return;
+    this.tickTimer = setInterval(() => this.paint(), TICK_MS);
+  }
+
+  stopTickTimer() {
+    if (!this.tickTimer) return;
+    clearInterval(this.tickTimer);
+    this.tickTimer = null;
+  }
+
   startPacing() {
-    if (this.engine) return;
+    if (this.engine) {
+      this.ensureTickTimer();
+      return;
+    }
     const preset = getPreset(this.config.activePresetId) || getPreset("balanced-hq");
     this.engine = new PacingEngine({
       config: this.config,
@@ -648,7 +783,7 @@ export class PageTranslator {
       sentenceHoldMs: Number.isInteger(this.config.sentenceHoldMs) ? this.config.sentenceHoldMs : 2500,
       onDispatch: (batch) => this.dispatch(batch),
     });
-    this.tickTimer = setInterval(() => this.paint(), TICK_MS);
+    this.ensureTickTimer();
   }
 
   /**
@@ -690,6 +825,172 @@ export class PageTranslator {
     }
   }
 
+  // ---------- on demand (VOD): one episode, its own timeline ----------
+
+  /** The active preset's batching and the viewer's display settings, as the episode's timeline takes them. */
+  configureVod(controller) {
+    const config = this.config || {};
+    const preset = getPreset(config.activePresetId) || getPreset("balanced-hq");
+    controller.configure({
+      maxBatchCues: preset.maxBatchCues,
+      bibleLookupMode: preset.bibleLookupMode,
+      hintLookup: (cues) => this.scriptureHints(cues),
+      minHoldMs: config.minHoldMs,
+      displayMergeEnabled: config.displayMergeEnabled !== false,
+      displayMergeMaxChars: config.displayMergeMaxChars,
+      displayMergeShortThreshold: config.displayMergeShortThreshold,
+      subtitleLayoutMode: config.subtitleLayoutMode === "popon" ? "popon" : "rollup",
+    });
+  }
+
+  /**
+   * Start the episode's timeline from its caption track: the sidecar the player's own playlist item
+   * names, else a track a request on the page revealed (`descriptor`). Once per episode — a track
+   * named later never replaces one already under way. Returns whether a timeline was started.
+   */
+  startVod(descriptor = null) {
+    if (this.mediaMode !== "vod" || this.vod || !this.active) return false;
+    const url = descriptor ? descriptor.playlistUrl || descriptor.lowestUrl : this.vodCaptionUrl;
+    if (!url) return false;
+    const kind = descriptor ? descriptor.kind : "vod-vtt";
+    try {
+      this.vod = new VodController({
+        mediaKey: this.mediaId || this.channelSlug,
+        trackUrl: url,
+        trackKind: kind,
+        onDispatch: (batch) => this.dispatch(batch),
+        onSeek: () => this.onVodSeek(),
+      });
+    } catch (error) {
+      console.warn("[TBN-Sub] 点播时间轴未能建立", error && error.message ? error.message : error);
+      return false;
+    }
+    const controller = this.vod;
+    const hadNoCaptions = Boolean(this.vodNoCaptions);
+    this.vodTrack = { url, kind };
+    this.vodLine = null;
+    this.vodNoCaptions = "";
+    this.noCaptionsSinceMs = 0;
+    if (hadNoCaptions && this.statusText === "无英文字幕") {
+      // A track arrived after the grace window declared no-captions: restore the real status at
+      // once instead of leaving "无英文字幕" on screen until the next 25 s health check.
+      if (this.hostState === "online") this.setStatus(this.statusForHost("online"), false);
+      else if (this.hostState === "auth-error" || this.hostState === "workspace-error") {
+        this.setStatus(this.statusForHost(this.hostState), true);
+      } else this.setStatus("准备中", false);
+    }
+    this.activeStream = { kind, source: "jwp-vod", playlistUrl: url, variantUrl: url };
+    this.configureVod(controller);
+    controller.setSession(this.sessionId);
+    // The caption transport now in use belongs in the runtime logs (FR-027).
+    this.reportRuntimeEvent({ kind: "stream_detected", streamKind: "vod-vtt", reason: "jwp-vod" });
+    controller.update(this.positionMs, { playing: this.isPlaying() && !this.adPlaying, adPlaying: this.adPlaying });
+    controller.load().then((result) => this.onVodLoaded(controller, result), () => {});
+    return true;
+  }
+
+  /** The episode's track has been read (or, for the chunked kind, its table of chunks). */
+  onVodLoaded(controller, result) {
+    if (this.vod !== controller || !this.active) return; // the episode changed while it was being read
+    if (!result.ok) {
+      this.setStatus("字幕轨道读取失败", true); // the timeline asks again by itself a little later
+      return;
+    }
+    if (result.reason === "empty-track") this.declareNoCaptions("empty-track");
+    if (this.positionMs !== null) controller.update(this.positionMs, { playing: this.isPlaying() && !this.adPlaying, adPlaying: this.adPlaying });
+  }
+
+  /** The episode is over for us: its timeline and cache go with it, and nothing more is sent for it. */
+  stopVod() {
+    if (this.vod) this.vod.destroy();
+    this.vod = null;
+    this.vodTrack = null;
+    this.vodLine = null;
+    this.vodNoCaptions = "";
+    this.noCaptionsSinceMs = 0;
+    this.positionMs = null;
+    this.positionAtMs = 0;
+  }
+
+  /** The viewer jumped: what was on screen belongs to where they came from. */
+  onVodSeek() {
+    this.vodLine = null;
+    if (this.ui) this.ui.clearLine(); // the roll-up stack included
+  }
+
+  /**
+   * An episode is only called caption-less once it has plainly been playing without any track for a
+   * moment: tracks can be a little late, and an ad or a pause says nothing either way.
+   */
+  checkNoCaptions() {
+    if (this.mediaMode !== "vod" || !this.active || this.vod || this.vodNoCaptions || this.vodTrack) return;
+    const settled = this.vodTracksReady && !this.hasCaptionTrack && !this.vodCaptionUrl && this.isPlaying() && !this.adPlaying;
+    if (!settled) {
+      this.noCaptionsSinceMs = 0;
+      return;
+    }
+    this.noCaptionsSinceMs = this.noCaptionsSinceMs || Date.now();
+    if (Date.now() - this.noCaptionsSinceMs >= NO_CAPTIONS_GRACE_MS) this.declareNoCaptions("no-caption-track");
+  }
+
+  /**
+   * Nothing to translate (FR-026): say so calmly, once, and leave it at that — no ASR, no batch, and
+   * the native captions (there are none) stay exactly as they are.
+   */
+  declareNoCaptions(reason) {
+    if (this.vodNoCaptions) return;
+    this.vodNoCaptions = reason;
+    this.hasChineseOutput = false;
+    this.vodLine = null;
+    if (this.ui) {
+      this.ui.clearLine();
+      this.ui.notify("该点播节目无英文字幕，已暂停翻译", 5);
+    }
+    this.setStatus("无英文字幕", false);
+    this.reportRuntimeEvent({ kind: "no_captions", reason });
+  }
+
+  /** On demand nothing is paced: the episode's position alone says what is on screen. */
+  paintVod() {
+    const positionMs = this.vodPositionMs();
+    const line = !this.vodNoCaptions && this.vod && positionMs !== null
+      ? this.vod.displayAt(positionMs, Date.now(), { adPlaying: this.adPlaying })
+      : null;
+    this.vodLine = line;
+    if (this.config.displayMode === "en-only") {
+      this.ui.clearLine(); // 原英文 shows the player's own caption track
+    } else if (line) {
+      if (!this.hasChineseOutput) {
+        // The first Chinese line is ready: only now hide the native English captions.
+        this.hasChineseOutput = true;
+        this.ui.setState(this.barState());
+      }
+      this.ui.showLine({ cueId: line.cueId, zhText: line.zhText, enText: line.enText, mode: this.config.displayMode });
+    } else {
+      this.ui.clearLine();
+    }
+    this.checkNoCaptions();
+  }
+
+  /** The on-demand rows of the HUD: where the episode is, and how far ahead it is translated. */
+  vodHudLines() {
+    const clock = (ms) => {
+      const seconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor((seconds % 3600) / 60);
+      return (hours ? hours + ":" + String(minutes).padStart(2, "0") : minutes) + ":" + String(seconds % 60).padStart(2, "0");
+    };
+    const lines = [{ text: "点播  " + (this.vodNoCaptions ? "无英文字幕"
+      : clock(this.vodPositionMs()) + " / " + (this.durationSec ? clock(this.durationSec * 1000) : "-")) }];
+    if (!this.vod) return lines;
+    const stats = this.vod.stats();
+    lines.push({ text: `缓冲  提前 ${stats.bufferAheadSec.toFixed(0)}s  窗口 ${stats.lookaheadSec}s  在途 ${stats.inFlight}` });
+    lines.push({ text: `字幕  已翻 ${stats.translatedCues}/${stats.totalCues}  待翻 ${stats.pending}` + (stats.givenUp ? `  放弃 ${stats.givenUp}` : "") });
+    if (stats.chunksTotal) lines.push({ text: `分片  ${stats.chunksLoaded}/${stats.chunksTotal}` });
+    if (stats.seekCount) lines.push({ text: `跳转  ${stats.seekCount} 次` });
+    return lines;
+  }
+
   dispatch(batch) {
     if (!this.port) this.connectPort();
     if (!this.port) return;
@@ -709,8 +1010,16 @@ export class PageTranslator {
     });
   }
 
-  onTranslatedCue(translated) {
+  /** One translated cue. `batchId` is the batch it belongs to (an episode takes only what its batch in flight delivers). */
+  onTranslatedCue(translated, batchId) {
     if (!translated || translated.parseStatus === "missing") return;
+    if (this.vod) {
+      if (this.vod.onTranslated({ batchId, translatedCue: translated })) this.paint();
+      return;
+    }
+    // Still streaming for a batch this queue never sent (an episode's, before a switch to a live
+    // channel): it is nobody's cue here.
+    if (batchId && this.queue && !this.queue.find(batchId)) return;
     const coveredIds = translated.coveredCueIds && translated.coveredCueIds.length ? translated.coveredCueIds : [translated.cueId];
     const covered = coveredIds.map((cueId) => this.cueById.get(cueId)).filter(Boolean);
     const first = covered.length ? covered[0] : this.recentCues.find((item) => item.cueId === coveredIds[0]);
@@ -754,6 +1063,7 @@ export class PageTranslator {
     } else {
       this.setStatus(this.statusForHost(this.hostState), this.hostState !== "online");
     }
+    if (this.vod) this.vod.batchFinished(payload.batchId, status);
     if (this.queue) this.queue.turnFinished(payload.batchId, status);
     this.paint();
   }
@@ -767,7 +1077,10 @@ export class PageTranslator {
 
   paint() {
     if (!this.ui) return;
-    if (this.engine) {
+    if (this.mediaMode === "vod") {
+      // An episode has no queue to advance: its own position says what is on screen.
+      this.paintVod();
+    } else if (this.engine) {
       // The queue keeps advancing whatever is drawn, so switching back is seamless.
       const line = this.engine.tick();
       // 原英文 shows the player's own caption track: the overlay must not compete with it.
@@ -799,10 +1112,14 @@ export class PageTranslator {
       { text: `服务  ${this.hostState === "online" ? "在线" : this.hostState}`, tone: this.hostState === "online" ? "" : "error" },
       { text: `会话  ${this.sessionId ? this.sessionId.slice(0, 24) : "（无）"}` },
       { text: `阶段  ${stage}` },
-      { text: `字幕  显示 #${stats.showing === null ? "-" : stats.showing}  待播 ${stats.waiting}  待翻 ${this.pendingCues}` },
-      { text: `延时  ${stats.lagSec === null ? "-" : (stats.lagSec >= 0 ? "+" : "") + stats.lagSec.toFixed(1) + "s"}${stats.skipped ? `  跳过 ${stats.skipped}` : ""}` },
-      { text: `锚点  ${this.anchorMatched}/${this.anchorSeen} 条对上` },
     ];
+    if (this.mediaMode === "vod") {
+      lines.push(...this.vodHudLines());
+    } else {
+      lines.push({ text: `字幕  显示 #${stats.showing === null ? "-" : stats.showing}  待播 ${stats.waiting}  待翻 ${this.pendingCues}` });
+      lines.push({ text: `延时  ${stats.lagSec === null ? "-" : (stats.lagSec >= 0 ? "+" : "") + stats.lagSec.toFixed(1) + "s"}${stats.skipped ? `  跳过 ${stats.skipped}` : ""}` });
+      lines.push({ text: `锚点  ${this.anchorMatched}/${this.anchorSeen} 条对上` });
+    }
     if (record) {
       const seconds = (value) => (value === null || value === undefined ? "-" : (value / 1000).toFixed(1) + "s");
       lines.push({ text: `上轮  ${seconds(record.totalTurnMs)}  R=${record.throughputRatioR}` });
@@ -865,7 +1182,12 @@ export class PageTranslator {
     const next = OverlayUi.nextDisplayMode(this.config.displayMode);
     this.config = await this.store.save({ displayMode: next });
     this.ui.setState(this.barState());
-    if (this.engine && this.engine.showing) {
+    if (this.mediaMode === "vod") {
+      // An episode redraws its line on the next paint; nothing is kept from a live queue.
+      if (this.vodLine) {
+        this.ui.showLine({ cueId: this.vodLine.cueId, zhText: this.vodLine.zhText, enText: this.vodLine.enText, mode: next });
+      }
+    } else if (this.engine && this.engine.showing) {
       this.ui.showLine({
         cueId: this.engine.showing.cueId,
         zhText: this.engine.showing.zhText,

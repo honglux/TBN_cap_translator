@@ -9,6 +9,12 @@
 //
 // Same session, no second one: the master playlist of a fresh MediaTailor request would start a new
 // session with its own ad breaks (research R2). Nothing here touches the page's own requests.
+//
+// Two on-demand (VOD) caption descriptors are classified here as well (research R20), so the same
+// capture path can report them; they are consumed only by the VOD pipeline (vod_controller.js):
+//   jwp-vod      cdn.jwplayer.com/tracks/<id>.vtt              → whole-episode WebVTT sidecar
+//   jwp-vod      *.jwpsrv.com/…/<name>.webvtt.m3u8             → WebVTT media playlist (60 s chunks)
+// A live descriptor is never replaced by one of them (see shouldAdoptPlaylist).
 import { PLAYLIST_POLL_MS } from "../shared/constants.js";
 
 const VIDEO_VARIANT = /\/[0-3]\.m3u8(\?|$)/;
@@ -16,14 +22,21 @@ const SUBTITLE_PLAYLIST = /\/(sub|subtitle|captions)[^/]*\.m3u8(\?|$)/i;
 const FAST_SUB_PLAYLIST = /\/sub_\d+\.m3u8(\?|$)/i;
 const FAST_MASTER_PLAYLIST = /\/manifest\.m3u8(\?|$)/i;
 const JWLIVE_VIDEO_PLAYLIST = /live-video=\d+\.m3u8(\?|$)/i;
+/** Captions sidecar of a JW Platform media item. */
+const JWP_VOD_TRACK = /\/tracks\/[^/]+\.vtt$/i;
+/** Thumbnail scrubbing strips are VTT files too: sprite coordinates, never a word of text. */
+const JWP_VOD_THUMBNAILS = /\/strips\//i;
+/** WebVTT media playlist of a JW Platform media item (its segments are 60 s `.webvtt` chunks). */
+const JWP_VOD_HLS = /\/[^/]*\.webvtt\.m3u8$/i;
 
 /** The lowest video rendition of a variant playlist URL. */
 export const lowestRendition = (url) => String(url || "").replace(/\/[0-3]\.m3u8/, "/0.m3u8");
 
 /**
- * What kind of live playlist is this URL (data-model.md §1.1 StreamPlaylistDescriptor)?
- * Returns { kind: "cea608" | "webvtt" | "master", source: "mediatailor" | "jwplive" | "fast-jwp",
- * playlistUrl, variantUrl } or null for anything that is not a live caption-bearing playlist.
+ * What kind of playlist or caption track is this URL (data-model.md §1.1 StreamPlaylistDescriptor)?
+ * Returns { kind: "cea608" | "webvtt" | "master" | "vod-vtt" | "vod-vtt-hls",
+ * source: "mediatailor" | "jwplive" | "fast-jwp" | "jwp-vod", playlistUrl, variantUrl } or null for
+ * anything that is not a caption-bearing playlist or VOD track.
  */
 export function classifyPlaylistUrl(url) {
   const value = String(url || "");
@@ -72,6 +85,22 @@ export function classifyPlaylistUrl(url) {
     }
     return null;
   }
+
+  if (host === "cdn.jwplayer.com") {
+    // The thumbnail strips come first: they end in .vtt as well and must never be read as captions.
+    if (JWP_VOD_THUMBNAILS.test(parsed.pathname)) return null;
+    if (JWP_VOD_TRACK.test(parsed.pathname)) {
+      return { kind: "vod-vtt", source: "jwp-vod", playlistUrl: value, variantUrl: value };
+    }
+    return null; // manifests/<mediaId>.m3u8 is a master playlist: the page sniffer reads it, nobody fetches it
+  }
+
+  if (/(^|\.)jwpsrv\.com$/i.test(host)) {
+    if (JWP_VOD_HLS.test(parsed.pathname)) {
+      return { kind: "vod-vtt-hls", source: "jwp-vod", playlistUrl: value, variantUrl: value };
+    }
+    return null; // video renditions of the same item are not caption playlists
+  }
   return null;
 }
 
@@ -87,20 +116,28 @@ const SOURCE_PRIORITY = Object.freeze({
   "jwplive:cea608": 3,
   "fast-jwp:master": 2,
   "jwplive:master": 2,
+  // On-demand tracks rank only against each other: one whole file beats a chunked playlist.
+  "jwp-vod:vod-vtt": 7,
+  "jwp-vod:vod-vtt-hls": 6,
 });
 
 const descriptorUrl = (item) => String((item && (item.playlistUrl || item.lowestUrl)) || "");
 const descriptorRank = (item) => SOURCE_PRIORITY[`${(item && item.source) || ""}:${(item && item.kind) || ""}`] || 1;
+const isVodDescriptor = (item) => Boolean(item) && item.source === "jwp-vod";
 
 /**
  * Should the poller / capture table switch to `incoming` when `current` is already known?
  * A confirmed WebVTT track upgrades over video renditions (so MediaTailor-wrapped FAST channels move
  * from 0.m3u8 to 5.m3u8); MediaTailor CEA-608 on a linear channel is never replaced by a jwplive URL;
  * a FAST WebVTT track is never downgraded to its master playlist; identical resolved URLs don't rebuild.
+ * Live and on-demand stay apart: a VOD track never overrides what a live channel is using, while a
+ * live channel always takes its tab back from a VOD track; among VOD tracks the single file wins.
  */
 export function shouldAdoptPlaylist(current, incoming) {
   if (!incoming) return false;
   if (!current) return true;
+  if (isVodDescriptor(incoming) && !isVodDescriptor(current)) return false;
+  if (!isVodDescriptor(incoming) && isVodDescriptor(current)) return true;
   const currentUrl = descriptorUrl(current);
   const incomingUrl = descriptorUrl(incoming);
   if (currentUrl && incomingUrl && currentUrl === incomingUrl) {

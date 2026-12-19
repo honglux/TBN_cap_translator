@@ -168,7 +168,9 @@ async function handle(port, message) {
       const wasAttached = client.attached;
       client.attached = false;
       turnQueue = [];
-      if (payload.reason === "nav-away" || payload.reason === "channel-switch") forgetPlaylist(client.tabId);
+      if (payload.reason === "nav-away" || payload.reason === "channel-switch" || payload.reason === "unload") {
+        forgetPlaylist(client.tabId);
+      }
       // Logged while the session is still known, and written at once: the page may be going away.
       if (wasAttached) logChannelDetached(client, payload.reason || "detach");
       break;
@@ -265,8 +267,14 @@ async function attachChannel(port, client, channelSlug) {
   if (session) {
     post(port, "SESSION_STATUS", { session, hostState: "online", messageZh: "" });
     const captured = await knownPlaylist(client.tabId);
-    if (captured && captured.channelSlug && channelSlug && captured.channelSlug !== channelSlug) {
-      // Same-tab channel switch: the saved playlist belongs to the previous channel; drop it.
+    const isVodCaptured = Boolean(captured) && (
+      captured.source === "jwp-vod" || captured.kind === "vod-vtt" || captured.kind === "vod-vtt-hls"
+    );
+    const staleChannel = Boolean(captured && captured.channelSlug && channelSlug && captured.channelSlug !== channelSlug);
+    const staleVod = Boolean(isVodCaptured && captured.channelSlug !== channelSlug);
+    if (staleChannel || staleVod) {
+      // Same-tab channel/episode switch (or an unattributed VOD track from a prior unattached page):
+      // drop it rather than replaying one video's captions onto another.
       await forgetPlaylist(client.tabId);
     } else if (captured) {
       // The transport outlives the worker that captured it; the next stream_detected event refines it.
@@ -388,7 +396,8 @@ async function streamBatch(port, config, preset, batch, cues, prompt) {
           : event.type === "delta" ? "generating" : null;
       if (stage) post(port, "TURN_STAGE", { batchId: batch.batchId, stage, elapsedMs: event.tMs });
     },
-    onCue: (cue) => post(port, "CUE_TRANSLATED", { translatedCue: { ...cue, readyAtMs: Date.now() } }),
+    // `batchId` rides along so an on-demand episode can drop cues still streaming for a previous one.
+    onCue: (cue) => post(port, "CUE_TRANSLATED", { batchId: batch.batchId, translatedCue: { ...cue, readyAtMs: Date.now() } }),
   });
 }
 
@@ -522,7 +531,7 @@ const TURN_LOG_FIELDS = Object.freeze([
   "parsedCueCount", "missingCueCount", "outcome", "errorCode",
 ]);
 /** What the page may report as RUNTIME_EVENT (extension-messaging.md §3.1). */
-const CONTENT_RUNTIME_EVENTS = Object.freeze(["overload_skip", "stream_detected", "host_error"]);
+const CONTENT_RUNTIME_EVENTS = Object.freeze(["overload_skip", "stream_detected", "host_error", "no_captions"]);
 /** Settings that are bookkeeping rather than a choice: their change is not an event. */
 const UNLOGGED_CONFIG_KEYS = Object.freeze(["activeSessionId", "reflectSessionId"]);
 

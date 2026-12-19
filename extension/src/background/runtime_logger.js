@@ -24,7 +24,8 @@ export const RUNTIME_LOG_FLUSH_INTERVAL_MS = 60000;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const RUNTIME_LOG_EVENTS = Object.freeze(["channel_attach", "channel_switch", "channel_detach", "turn", "runtime_event"]);
-export const RUNTIME_LOG_STREAM_KINDS = Object.freeze(["cea608", "webvtt", "master"]);
+/** Active caption transport: the three live ones, and the WebVTT sidecar of an on-demand episode. */
+export const RUNTIME_LOG_STREAM_KINDS = Object.freeze(["cea608", "webvtt", "master", "vod-vtt"]);
 /** runtime_event kinds whose entries are worth getting on disk at once. */
 const URGENT_RUNTIME_EVENT_KINDS = new Set(["stall_cancel", "host_error"]);
 const URGENT_TURN_OUTCOMES = new Set(["timeout", "error", "aborted", "failed"]);
@@ -208,7 +209,7 @@ function sanitizeValue(value, depth, seen) {
  * field order, or null when the entry is not a loggable event at all (unknown event, no detail
  * object, unusable timestamp). Field rules are enforced here once, for every caller:
  *   sessionId ≤ 128, channelSlug lowercase `^[a-z0-9-]+$` ≤ 80, streamKind null | cea608 | webvtt |
- *   master, presetId ≤ 64, tsIso timezone-qualified ISO-8601 of 20..40 characters.
+ *   master | vod-vtt, presetId ≤ 64, tsIso timezone-qualified ISO-8601 of 20..40 characters.
  */
 export function sanitizeRuntimeLogEntry(entry) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;

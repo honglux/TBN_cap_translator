@@ -79,7 +79,10 @@ export class SessionManager {
     }
     const slug = typeof channelSlug === "string" && /^[a-z0-9-]+$/.test(channelSlug) ? channelSlug : "";
     let channelCard = "";
-    if (slug) {
+    // An on-demand episode ("vod-<slug>") has no channel card of its own. Not asking for one keeps
+    // every episode on exactly the same L1 + L2 prompt — no 404 per episode, and the session's prefix
+    // cache carries straight over from one episode to the next.
+    if (slug && !slug.startsWith("vod-")) {
       try {
         const raw = await dsh.readTextFile(config, basePath + "\\channels\\" + slug + ".md");
         if (typeof raw === "string") channelCard = raw;

@@ -12,7 +12,7 @@
 | `prompt_rules.md` | L2 跨频道动态规则（由 `[TBN-Reflect]` 反思会话自动维护，硬上限 2400 字符） |
 | `channels/<slug>.md` | L2b/L3 频道专属小抄（按需自动生成，硬上限 1200 字符） |
 | `.reflect_history/<YYYY-MM-DD>/` | 反思会话的备份与报告目录：修改文件前把原文件备份到这里（保留旧版供回滚）；每次反思另写一份 `report.md` 诊断报告（没有改动也要写），说明这段时间看到了什么、为什么改或为什么不改 |
-| `.runtime_logs/` | **只读**。浏览器扩展自动写入的运行日志（`<日期>_<时分秒>.jsonl`，每行一条结构化事件：进入 / 切换 / 离开频道、每一轮翻译的延时分解、卡顿取消、上下文压缩、主机故障），保留 30 天后由扩展自动清理。任何会话都不要在这里写入、修改、移动或删除文件 |
+| `.runtime_logs/` | **只读**。浏览器扩展自动写入的运行日志（`<日期>_<时分秒>.jsonl`，每行一条结构化事件：进入 / 切换 / 离开频道、每一轮翻译的延时分解、卡顿取消、上下文压缩、主机故障、点播运行事件），保留 30 天后由扩展自动清理。任何会话都不要在这里写入、修改、移动或删除文件。点播（VOD）相关字段：`channelSlug` 为 `vod-<slug>`，`streamKind` 为 `vod-vtt`；`runtime_event` 的 `kind` 出现 `no_captions`（无英文字幕的点播节目，`reason` 说明是 `no-caption-track` 还是 `empty-track`）或 `overload_skip`（直播字幕积压跳过） |
 | `bible/INDEX.md` | 圣经 66 卷索引：卷代码、中英文书卷名、章数、对应文件 |
 | `bible/cnvs_en/` | 《圣经·新译本》简体与英文（KJV）逐节对照，每卷一个文件，每节一行 |
 | `bible/lookup_bible.py` | 可选的快速查经脚本（只读） |
@@ -54,7 +54,7 @@ grep -rni "considered not his own body" bible/cnvs_en/
 - **L1 协议内核**（不可变）：NDJSON 输出格式、id 覆盖规则与内容安全过滤，由扩展内置。
 - **L2 `prompt_rules.md`**：跨频道通用质量规则，扩展在会话建立/热同步时读取并追加到系统提示词末尾（≤ 2400 字符，超长或仅注释则忽略）。
 - **L2b `channels/<slug>.md`**：当前播放频道的专属小抄（常驻嘉宾、专名、语风）；按 `channelSlug` 读取（≤ 1200 字符），切台时只更新系统提示词尾部。
-- **`[TBN-Reflect]` 周期反思**：独立于实时翻译会话，按增量时间区间自主调查——先浏览 `.runtime_logs/`（只读）里覆盖该区间的运行日志，弄清这段时间看过哪些频道、何时切台、哪些轮次延时偏高，再用 DSH 的 `session_event_search` / `session_event_read` 检索 `[TBN-Sub]` 会话里同一段对话；仅在发现重复问题时更新 `prompt_rules.md`、`glossary.md`、`programs/tbn_hosts.md` 或 `channels/<slug>.md`；改动前把原文件备份到 `.reflect_history/<YYYY-MM-DD>/`，并在同一目录写出本次的 `report.md`；绝不触碰 `bible/`、`AGENTS.md` 与 `.runtime_logs/`。
+- **`[TBN-Reflect]` 周期反思**：独立于实时翻译会话，按增量时间区间自主调查——先浏览 `.runtime_logs/`（只读）里覆盖该区间的运行日志，弄清这段时间看过哪些频道（`channelSlug`，点播为 `vod-*`）与字幕流类型（直播 `cea608` / `webvtt` / `master`，点播 `vod-vtt`）、何时切台、哪些轮次延时偏高、是否有点播节目报过 `no_captions`，再用 DSH 的 `session_event_search` / `session_event_read` 检索 `[TBN-Sub]` 会话里同一段对话；仅在发现重复问题时更新 `prompt_rules.md`、`glossary.md`、`programs/tbn_hosts.md` 或 `channels/<slug>.md`（`vod-*` 频道没有专属小抄，也不读取）；改动前把原文件备份到 `.reflect_history/<YYYY-MM-DD>/`，并在同一目录写出本次的 `report.md`；绝不触碰 `bible/`、`AGENTS.md` 与 `.runtime_logs/`。
 
 ## 查经脚本（可选）
 

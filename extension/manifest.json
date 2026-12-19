@@ -14,6 +14,8 @@
     "https://*.mediatailor.us-east-1.amazonaws.com/*",
     "https://*.jwplive.com/*",
     "https://*.fast.jwp.services/*",
+    "https://cdn.jwplayer.com/*",
+    "https://*.jwpsrv.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
@@ -61,6 +63,7 @@
         "src/engine/hls_poller.js",
         "src/engine/ndjson_parser.js",
         "src/engine/pacing_engine.js",
+        "src/engine/vod_controller.js",
         "src/decoder/cea608_decoder.js",
         "src/decoder/decoder_worker.js",
         "src/decoder/ts_parser.js",
