@@ -14,6 +14,7 @@ export class SessionManager {
     this.store = store;
     this.now = now;
     this.session = null; // TranslationSession (data-model §4)
+    this.layers = null; // { promptRulesHash, channelCardHash, channelSlug }: dynamic layers last rendered
     this.health = "online";
     this.messageZh = "";
     this.opening = null;
@@ -22,6 +23,25 @@ export class SessionManager {
   /** The session the extension is using, if any. */
   get current() {
     return this.session;
+  }
+
+  /**
+   * Hashes of the dynamic prompt layers the session's Head Prompt was last rendered with — L2
+   * workspace/prompt_rules.md and L2b workspace/channels/<slug>.md — or null before the first
+   * render. The runtime logs cite them to tell which rules a channel switch left in force.
+   */
+  get layerHashes() {
+    return this.layers ? { ...this.layers } : null;
+  }
+
+  /** Note the dynamic layers of a rendered prompt (an unreadable workspace list keeps the last ones). */
+  rememberLayers(prompt) {
+    if (!prompt) return;
+    this.layers = {
+      promptRulesHash: prompt.promptRulesHash || "",
+      channelCardHash: prompt.channelCardHash || "",
+      channelSlug: prompt.channelSlug || "",
+    };
   }
 
   /**
@@ -199,12 +219,15 @@ export class SessionManager {
         await dsh.setSystemPrompt(config, savedId, prompt.text);
         await this.store.saveMeta({ ...meta, promptFingerprint: wanted, systemPromptLength: prompt.text.length,
           bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
-          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash,
+          channelCardHash: prompt.channelCardHash });
         this.session.systemPrompt = prompt.text;
       } else if (prompt) {
         await this.store.saveMeta({ ...meta, bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
-          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash,
+          channelCardHash: prompt.channelCardHash });
       }
+      this.rememberLayers(prompt); // the session now carries exactly these layers
       report("online", "");
       return this.session;
     }
@@ -229,6 +252,7 @@ export class SessionManager {
       const reasoningEffort = await this.applyReasoningEffort(config, sessionId, preset, {});
       const applied = await dsh.setSystemPrompt(config, sessionId, prompt.text);
       if (applied.applied !== true) throw new HostError("SYSTEM_PROMPT_NOT_APPLIED", "会话没有接受 Head Prompt");
+      this.rememberLayers(prompt);
       const access = await dsh.setPermission(config, sessionId, READ_ONLY_PRESET);
       this.session = {
         sessionId,
@@ -259,6 +283,7 @@ export class SessionManager {
         workspacePath: prompt.workspacePath,
         promptRulesLength: prompt.promptRulesLength,
         promptRulesHash: prompt.promptRulesHash,
+        channelCardHash: prompt.channelCardHash,
         reasoningEffort,
         turnCount: 0,
         compactionCount: 0,
@@ -339,11 +364,14 @@ export class SessionManager {
         session.systemPrompt = prompt.text;
         await this.store.saveMeta({ ...meta, promptFingerprint: wanted, systemPromptLength: prompt.text.length,
           bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
-          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash,
+          channelCardHash: prompt.channelCardHash });
       } else {
         await this.store.saveMeta({ ...meta, bibleAvailable: prompt.bibleAvailable, workspacePath: prompt.workspacePath,
-          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash });
+          promptRulesLength: prompt.promptRulesLength, promptRulesHash: prompt.promptRulesHash,
+          channelCardHash: prompt.channelCardHash });
       }
+      this.rememberLayers(prompt);
       session.bibleAvailable = prompt.bibleAvailable;
     }
     await this.store.saveMeta({ ...(await this.store.loadMeta() || {}), reasoningEffort: session.reasoningEffort });

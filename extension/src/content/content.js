@@ -19,6 +19,7 @@ import { ChannelLabelOverlay } from "./channel_overlay.js";
 const WORKER_URL = "src/decoder/decoder_worker.js";
 const TICK_MS = 200;
 const ANCHOR_OFFSETS = 9; // recent anchors averaged into the pts → wall-clock estimate
+const OVERLOAD_REPORT_MS = 15000; // one overload_skip log entry per stretch of falling behind, not one per cue
 
 const normalize = (text) => String(text || "").split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
 
@@ -60,6 +61,8 @@ export class PageTranslator {
     this.vttDecoder = null; // StreamVttDecoder for WebVTT (FAST) channels
     this.masterResolveToken = 0; // guards an in-flight master-playlist fetch against stale results
     this.hasChineseOutput = false; // native captions are hidden only after the first Chinese line
+    this.overloadReportedAtMs = 0; // when the last overload_skip entry went to the runtime logs
+    this.overloadSkipped = 0; // cues skipped since then, reported with the next entry
     this.setStatus("准备中", false);
   }
 
@@ -499,6 +502,9 @@ export class PageTranslator {
     if (this.poller) this.poller.stop();
     this.masterResolveToken += 1; // an older master resolution must not override this stream
     this.activeStream = { ...info };
+    // The caption transport now in use belongs in the runtime logs: CEA-608 and WebVTT are not timed
+    // the same way, which is what a latency investigation needs to know before anything else.
+    this.reportRuntimeEvent({ kind: "stream_detected", streamKind: info.kind, reason: info.source || "" });
     if (info.kind === "webvtt") {
       if (!this.vttDecoder) this.vttDecoder = new StreamVttDecoder();
       const poller = new HlsPoller({
@@ -629,7 +635,7 @@ export class PageTranslator {
     const preset = getPreset(this.config.activePresetId) || getPreset("balanced-hq");
     this.engine = new PacingEngine({
       config: this.config,
-      onNotice: (notice) => this.ui.notify(notice.messageZh, 3),
+      onNotice: (notice) => this.onOverloadSkip(notice),
       expectedShowAtMs: (item) => this.expectedShowAtMs(item),
     });
     this.queue = new CoalescingQueue({
@@ -643,6 +649,45 @@ export class PageTranslator {
       onDispatch: (batch) => this.dispatch(batch),
     });
     this.tickTimer = setInterval(() => this.paint(), TICK_MS);
+  }
+
+  /**
+   * The backlog was skipped. The engine reports each skipped cue as the picture moves on — a line
+   * at a time — while the runtime logs want one entry per stretch of falling behind, with every cue
+   * skipped in it added up. So the first skip is reported at once and the rest of the same stretch
+   * (anything within OVERLOAD_REPORT_MS) waits for the next entry.
+   */
+  onOverloadSkip(notice) {
+    this.ui.notify(notice.messageZh, 3);
+    const count = Number(notice.seconds) || 0;
+    const now = Date.now();
+    if (now - this.overloadReportedAtMs < OVERLOAD_REPORT_MS) {
+      this.overloadSkipped += count;
+      return;
+    }
+    this.overloadReportedAtMs = now;
+    const event = { kind: "overload_skip", skippedCount: count + this.overloadSkipped };
+    if (Number.isFinite(notice.lagSec)) event.lagSec = notice.lagSec;
+    this.overloadSkipped = 0;
+    this.reportRuntimeEvent(event);
+  }
+
+  /**
+   * A pacing anomaly or the caption transport in use, for workspace\.runtime_logs\ (FR-025). It
+   * travels to the service worker as RUNTIME_EVENT (extension-messaging.md §3.1), which writes it.
+   */
+  reportRuntimeEvent(payload) {
+    if (!this.port) return;
+    const event = {
+      channelSlug: this.channelSlug || undefined,
+      streamKind: this.activeStream ? this.activeStream.kind : undefined,
+      ...payload,
+    };
+    try {
+      this.port.postMessage({ type: "RUNTIME_EVENT", payload: event });
+    } catch {
+      // the service worker is gone: this one event is simply not recorded
+    }
   }
 
   dispatch(batch) {

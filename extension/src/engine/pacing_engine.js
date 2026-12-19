@@ -19,7 +19,9 @@ export class PacingEngine {
   /**
    * @param config    ExtensionConfig-shaped timing settings (minHoldMs, maxHoldMs, msPerChar, ...)
    * @param now       clock in epoch ms (injected for the tests)
-   * @param onNotice  called with { messageZh, seconds } when the backlog was skipped
+   * @param onNotice  called with { messageZh, seconds, lagSec } when the backlog was skipped:
+   *                          `seconds` counts the cues skipped (a historical name), `lagSec` is how
+   *                          far behind the picture the first of them was
    * @param expectedShowAtMs  optional (item) => epoch ms when the picture should reach this cue's
    *                          English caption, learned from the anchors seen so far. It lets a cue
    *                          whose on-screen caption never matched still reach the screen in time.
@@ -183,6 +185,8 @@ export class PacingEngine {
     // Overload: skip the backlog that is more than overloadSkipSeconds behind the picture.
     let skipped = 0;
     let head = this.head();
+    // How far behind the picture the backlog was (for the runtime logs): the lag of the first cue to go.
+    const lagSec = head ? Math.round(this.lagOf(head, atMs) / 100) / 10 : 0;
     while (head && this.lagOf(head, atMs) > this.overloadMs) {
       head.displayState = "skipped";
       head.pacingMode = "overload-skip";
@@ -193,7 +197,7 @@ export class PacingEngine {
     }
     if (skipped) {
       this.revision++;
-      if (this.onNotice) this.onNotice({ messageZh: `字幕积压过多，已跳过 ${skipped} 条旧字幕`, seconds: skipped });
+      if (this.onNotice) this.onNotice({ messageZh: `字幕积压过多，已跳过 ${skipped} 条旧字幕`, seconds: skipped, lagSec });
     }
     let next = this.head();
     if (!next) return null;

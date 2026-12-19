@@ -21,8 +21,11 @@ docs/dsh_api.txt
 # --- Local copyrighted Bible texts (personal workspace only) ---
 workspace/bible/
 
-# --- Reflection backups (kept local, tracked user state only) ---
+# --- Reflection backups and diagnostic reports (kept local, tracked user state only) ---
 workspace/.reflect_history/
+
+# --- Runtime logs the extension writes for [TBN-Reflect] (local only, 30-day retention) ---
+workspace/.runtime_logs/
 
 # --- Build outputs, recordings & generated exports ---
 dist/

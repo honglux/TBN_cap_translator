@@ -92,17 +92,30 @@ export function createConfigStore(area, options = {}) {
     async saveMeta(meta) {
       await area.set({ [SESSION_META_KEY]: meta });
     },
-    /** Call `handler(config)` whenever the stored config changes (options page, another tab). */
+    /**
+     * Call `handler(config, previous)` whenever the stored config changes (options page, another
+     * tab). `previous` is the config as it was just before, read from the change event itself — so
+     * a service worker that this very event woke up still knows what moved — or null when unknown.
+     */
     onChanged(handler) {
       // chrome.storage.local.onChanged passes (changes) only; chrome.storage.onChanged passes
       // (changes, areaName). Accepting both is what makes a settings change reach an open tab.
       const listener = (changes, areaName) => {
         if ((areaName !== undefined && areaName !== "local") || !changes || !changes[CONFIG_KEY]) return;
+        const change = changes[CONFIG_KEY];
+        let previous = null;
+        if (change.oldValue && typeof change.oldValue === "object") {
+          try {
+            previous = validateConfig(change.oldValue, base).config;
+          } catch {
+            previous = null;
+          }
+        }
         if (baselineReady) {
-          handler(validateConfig(changes[CONFIG_KEY].newValue, base).config);
+          handler(validateConfig(change.newValue, base).config, previous);
           return;
         }
-        void ready.then(() => handler(validateConfig(changes[CONFIG_KEY].newValue, base).config));
+        void ready.then(() => handler(validateConfig(change.newValue, base).config, previous));
       };
       area.onChanged.addListener(listener);
       return () => area.onChanged.removeListener(listener);

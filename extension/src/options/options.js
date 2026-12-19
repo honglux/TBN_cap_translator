@@ -326,6 +326,9 @@ function renderReflectStatus(response) {
   }
   parts.push("审阅至 seq " + (state.lastReflectedSeq || 0));
   parts.push("prompt_rules.md " + (state.promptRulesLength || 0) + " 字");
+  // The Agent's diagnostic report of the last reflection (workspace-relative), when there is one.
+  const reportPath = typeof state.lastReportPath === "string" ? state.lastReportPath.trim() : "";
+  if (reportPath) parts.push("诊断报告：" + reportPath);
   let text = parts.join(" ｜ ");
   if (state.lastSummaryZh) text += " ｜ " + state.lastSummaryZh;
   if (Array.isArray(state.lastUpdatedFiles) && state.lastUpdatedFiles.length) {

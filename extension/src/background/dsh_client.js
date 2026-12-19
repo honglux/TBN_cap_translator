@@ -101,6 +101,39 @@ async function readRawText(config, absPath, { signal = null, timeoutMs = 15000 }
   }
 }
 
+/**
+ * One request whose outcome is the HTTP status alone (no JSON envelope to unwrap): the workspace
+ * file-system writes of contract §2.1. Returns the raw Response; only a refused key (401) and
+ * transport failures are raised here, the caller decides what the other statuses mean.
+ */
+async function rawRequest(config, path, { method = "POST", headers = {}, body = null, timeoutMs = 30000 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(config.dshBaseUrl.replace(/\/+$/, "") + path, {
+      method,
+      headers: { Authorization: "Bearer " + config.dshApiKey, ...headers },
+      body,
+      signal: controller.signal,
+      cache: "no-store",
+      credentials: "omit",
+    });
+    if (response.status === 401) throw new HostError("AUTH_401", "API Key 被拒绝（401）", 401);
+    return response;
+  } catch (error) {
+    if (error instanceof HostError) throw error;
+    if (error && error.name === "AbortError") throw new HostError("TIMEOUT", "连接本机 DSH 超时");
+    throw new HostError("HOST_UNREACHABLE", "连不上本机 DSH（127.0.0.1）");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function refusedStatus(response, what) {
+  const text = await response.text().catch(() => "");
+  throw new HostError("HTTP_" + response.status, `${what}失败（${response.status}）：${text.slice(0, 200)}`, response.status);
+}
+
 export const dsh = {
   status: (config, options) => request(config, "/system/status", options),
   models: (config, options) => request(config, "/models", options),
@@ -117,6 +150,53 @@ export const dsh = {
   },
   /** GET /fs/download — raw UTF-8 text of a workspace file, or null on HTTP 404. */
   readTextFile: (config, absPath, options) => readRawText(config, absPath, options),
+  /**
+   * POST /fs/mkdir — one subdirectory inside the workspace. The host answers 200 when it created
+   * the directory and 409 ALREADY_EXISTS when it is already there: both mean "ready".
+   */
+  mkdir: async (config, parentPath, name, { timeoutMs = 15000 } = {}) => {
+    const response = await rawRequest(config, "/fs/mkdir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ path: parentPath, name }),
+      timeoutMs,
+    });
+    if (response.status === 409) return { ready: true, existed: true };
+    if (!response.ok) await refusedStatus(response, "创建目录");
+    return { ready: true, existed: false };
+  },
+  /**
+   * POST /fs/upload — persist one raw UTF-8 text file (the body is the file content itself, not
+   * JSON). The host de-dupes a colliding file name with a `-1`, `-2` suffix and answers 200.
+   */
+  uploadTextFile: async (config, dirPath, filename, text, { timeoutMs = 30000 } = {}) => {
+    const body = String(text ?? "");
+    if (!body) throw new HostError("EMPTY_UPLOAD", "上传的文件内容不能为空");
+    const response = await rawRequest(config, "/fs/upload?path=" + encodeURIComponent(dirPath)
+      + "&filename=" + encodeURIComponent(filename), {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body,
+      timeoutMs,
+    });
+    if (!response.ok) await refusedStatus(response, "写入文件");
+    // { ok, data } envelope or a bare object: either way the stored name is what we want to know.
+    const document = await response.json().catch(() => null);
+    const data = document && document.data !== undefined ? document.data : document;
+    return { uploaded: true, filename: (data && (data.filename || data.name)) || filename };
+  },
+  /**
+   * DELETE /fs/remove — delete one workspace file. 200 removed it, 404 means it was already gone:
+   * both count as success, so a prune never fails on a file another run removed first.
+   */
+  removeFile: async (config, absPath, { timeoutMs = 15000 } = {}) => {
+    const response = await rawRequest(config, "/fs/remove?path=" + encodeURIComponent(absPath), {
+      method: "DELETE", timeoutMs,
+    });
+    if (response.status === 404) return { removed: false, absent: true };
+    if (!response.ok) await refusedStatus(response, "删除文件");
+    return { removed: true, absent: false };
+  },
   /** GET /sessions/{id}/history — cold-safe paginated message history (contract §2.1). */
   sessionHistory: async (config, sessionId, { maxMessages = 100, beforeSeq = null } = {}, options) => {
     let path = "/sessions/" + encodeURIComponent(sessionId) + "/history?maxMessages=" + encodeURIComponent(maxMessages);
@@ -381,11 +461,15 @@ function classify(data) {
 
 /**
  * One long-running reflection turn (contract §2.2b): streams the final text back and counts tool
- * calls. Allows longer deliberation than a subtitle turn (stall 60 s, hard ceiling 240 s).
+ * calls. Reflection is non-real-time background work, so it gets generous headroom: the stall
+ * timer (180 s) is re-armed only by real progress frames (reasoning / tool_call / tool_result /
+ * delta), never by `: ping` heartbeats, and the whole turn is capped at 1200 s (20 min). A light
+ * MV3 Service Worker keepalive heartbeat runs while streaming so Chrome does not unload the worker
+ * mid-reflection if the user closes TBN+ tabs.
  * Returns { ok, text, outcome, errorCode, toolCallCount, totalTurnMs }.
  */
 export async function streamReflectTurn(config, sessionId, prompt, {
-  stallTimeoutMs = 60000, hardTimeoutMs = 240000, signal = null, onEvent = null,
+  stallTimeoutMs = 180000, hardTimeoutMs = 1200000, signal = null, onEvent = null,
 } = {}) {
   const started = performance.now();
   const parts = [];
@@ -397,6 +481,7 @@ export async function streamReflectTurn(config, sessionId, prompt, {
   if (signal) signal.addEventListener("abort", () => controller.abort(), { once: true });
   let stallTimer = null;
   let hardTimer = null;
+  let keepaliveTimer = null;
   let aborted = null;
   const armStall = () => {
     clearTimeout(stallTimer);
@@ -409,6 +494,16 @@ export async function streamReflectTurn(config, sessionId, prompt, {
     aborted = "HARD_TIMEOUT";
     controller.abort();
   }, hardTimeoutMs);
+  if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.getPlatformInfo === "function") {
+    keepaliveTimer = setInterval(() => {
+      try {
+        chrome.runtime.getPlatformInfo(() => {});
+      } catch {
+        // ignore if runtime context is tearing down
+      }
+    }, 20000);
+    if (keepaliveTimer && typeof keepaliveTimer.unref === "function") keepaliveTimer.unref();
+  }
 
   const consume = (event) => {
     const elapsed = Math.round(performance.now() - started);
@@ -511,6 +606,7 @@ export async function streamReflectTurn(config, sessionId, prompt, {
   } finally {
     clearTimeout(stallTimer);
     clearTimeout(hardTimer);
+    if (keepaliveTimer !== null) clearInterval(keepaliveTimer);
   }
   return {
     ok: outcome === "ok",

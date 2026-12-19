@@ -12,11 +12,12 @@ import { classifyPlaylistUrl, shouldAdoptPlaylist } from "../engine/hls_poller.j
 import { dsh, hostHealth, looksLikeQuotaExhaustion, resetProviderCache, streamTurn } from "./dsh_client.js";
 import { SessionManager } from "./session_manager.js";
 import { ReflectManager, createReflectStateStore } from "./reflect_manager.js";
+import { RUNTIME_LOG_STREAM_KINDS, RuntimeLogger } from "./runtime_logger.js";
 /** Where the captured playlist of each tab survives a service-worker restart (MV3 unloads it). */
 const PLAYLIST_STORE_KEY = "tbnSubPlaylists";
 
 const tabs = new Map(); // tabId -> { lowestUrl, variantUrl, capturedAtMs }
-const clients = new Map(); // port -> { tabId, channelSlug, attached }
+const clients = new Map(); // port -> { tabId, channelSlug, streamKind, attached }
 const telemetry = []; // TurnTelemetryRecord ring buffer, newest last
 const verseCache = new Map(); // book code -> verse lines of that book
 let turnQueue = [];
@@ -28,6 +29,10 @@ const sessions = new SessionManager({ store: configStore });
 const reflectStateStore = typeof chrome !== "undefined" && chrome.storage && chrome.storage.local
   ? createReflectStateStore(chrome.storage.local) : null;
 const reflect = new ReflectManager({ store: configStore, client: dsh, stateStore: reflectStateStore });
+// Runtime observability logs (FR-025, data-model.md §14): what the [TBN-Sub] conversation cannot
+// show on its own — channel attaches, switches and detaches, the latency breakdown of every turn,
+// stalls, compactions, host errors. They go to workspace\.runtime_logs\ for [TBN-Reflect] to read.
+const runtimeLogs = new RuntimeLogger({ client: dsh, loadConfig: () => configStore.load() });
 
 // ---------- playlist capture ----------
 
@@ -101,6 +106,10 @@ async function capturePlaylist(tabId, info) {
   const switchedChannel = previous && previous.channelSlug && channelSlug && previous.channelSlug !== channelSlug;
   if (!switchedChannel && previous && !shouldAdoptPlaylist(previous, record)) return;
   await rememberPlaylist(tabId, record);
+  // The caption transport of this tab, for the envelope of its runtime log entries.
+  if (RUNTIME_LOG_STREAM_KINDS.includes(record.kind)) {
+    for (const client of clients.values()) if (client.tabId === tabId) client.streamKind = record.kind;
+  }
   for (const [port, client] of clients) {
     if (client.tabId !== tabId || !client.attached) continue;
     post(port, "PLAYLIST_CAPTURED", record);
@@ -125,7 +134,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "tbn-sub-session") return;
   const tabId = port.sender && port.sender.tab ? port.sender.tab.id : -1;
-  clients.set(port, { tabId, channelSlug: "", attached: false });
+  clients.set(port, { tabId, channelSlug: "", streamKind: null, attached: false });
   port.onDisconnect.addListener(() => {
     clients.delete(port);
     if (![...clients.values()].some((client) => client.attached)) stopHealthWatch();
@@ -155,10 +164,18 @@ async function handle(port, message) {
     case "ATTACH_CHANNEL":
       await attachChannel(port, client, payload.channelSlug || "");
       break;
-    case "DETACH_CHANNEL":
+    case "DETACH_CHANNEL": {
+      const wasAttached = client.attached;
       client.attached = false;
       turnQueue = [];
       if (payload.reason === "nav-away" || payload.reason === "channel-switch") forgetPlaylist(client.tabId);
+      // Logged while the session is still known, and written at once: the page may be going away.
+      if (wasAttached) logChannelDetached(client, payload.reason || "detach");
+      break;
+    }
+    case "RUNTIME_EVENT":
+      // Content-side pacing anomalies and the caption transport in use (extension-messaging.md §3.1).
+      acceptRuntimeEvent(client, payload);
       break;
     case "DISPATCH_BATCH":
       await enqueueBatch(port, client, payload);
@@ -174,7 +191,18 @@ async function handle(port, message) {
       break;
     case "SESSION_COMPACT": {
       const config = await configStore.load();
-      const result = await sessions.compact(config);
+      let result;
+      try {
+        result = await sessions.compact(config);
+      } catch (error) {
+        // The session keeps its history and Head Prompt; the failed attempt still belongs in the logs.
+        logRuntimeEvent(client, "compact", { compacted: false, reason: String(error && error.code ? error.code : "COMPACT_ERROR") });
+        throw error;
+      }
+      logRuntimeEvent(client, "compact", {
+        compacted: Boolean(result.compacted),
+        reason: result.compacted ? "" : String(result.reasonZh || ""),
+      });
       post(port, "SESSION_STATUS", {
         session: sessions.current,
         hostState: "online",
@@ -185,6 +213,7 @@ async function handle(port, message) {
     case "HEALTH_CHECK": {
       const config = await configStore.load();
       const state = await hostHealth(config);
+      noteHostState(state, "health-check");
       post(port, "SESSION_STATUS", { session: sessions.current, hostState: state, messageZh: statusMessage(state) });
       break;
     }
@@ -209,10 +238,15 @@ async function handle(port, message) {
 async function attachChannel(port, client, channelSlug) {
   const config = await configStore.load();
   if (!config.enabled) {
+    if (client.attached) logChannelDetached(client, "disabled");
     client.attached = false;
     stopHealthWatch();
     return;
   }
+  // What the single persistent session was on before this attach: another channel makes it a switch.
+  const before = sessions.current
+    ? { channelSlug: sessions.current.channelSlug || "", ...(sessions.layerHashes || {}) }
+    : null;
   client.channelSlug = channelSlug;
   client.attached = true;
   const session = await sessions.attach({
@@ -220,6 +254,7 @@ async function attachChannel(port, client, channelSlug) {
     channelSlug,
     onStatus: (status) => post(port, "SESSION_STATUS", status),
   }).catch((error) => {
+    noteHostState(hostStateOf(error), "attach", { code: String((error && error.code) || "") });
     post(port, "SESSION_STATUS", {
       session: null,
       hostState: error.code === "AUTH_401" ? "auth-error" : "offline",
@@ -234,8 +269,12 @@ async function attachChannel(port, client, channelSlug) {
       // Same-tab channel switch: the saved playlist belongs to the previous channel; drop it.
       await forgetPlaylist(client.tabId);
     } else if (captured) {
+      // The transport outlives the worker that captured it; the next stream_detected event refines it.
+      if (RUNTIME_LOG_STREAM_KINDS.includes(captured.kind)) client.streamKind = captured.kind;
       post(port, "PLAYLIST_CAPTURED", captured);
     }
+    noteHostState("online", "attach");
+    logChannelAttached(session, channelSlug, before, client, Boolean(before || config.activeSessionId));
     startHealthWatch();
     // Periodic self-iteration: first attach starts the due clock; when due it runs concurrently in
     // its own [TBN-Reflect] session (never blocks live [TBN-Sub] translation). Reload the config
@@ -244,10 +283,9 @@ async function attachChannel(port, client, channelSlug) {
       .then(() => configStore.load())
       .then((fresh) => reflect.maybeRunDue({
         config: fresh,
-        onRulesUpdated: async () => {
-          const latest = await configStore.load();
-          await applyRuntimeConfig(latest, sessions.current ? sessions.current.channelSlug : "");
-        },
+        onRulesUpdated: () => applyUpdatedRules(),
+        // The latest runtime logs must be on disk before [TBN-Reflect] starts reading them (FR-024).
+        flushRuntimeLogs,
       }))
       .catch((error) => console.warn("[TBN-Sub] 反思调度出错", error && error.message ? error.message : error));
   }
@@ -276,20 +314,39 @@ async function applyRuntimeConfig(config, channelSlug = "") {
   }
 }
 
+/**
+ * A reflection reported workspace files it updated: when the L2 rules or the L2b channel card really
+ * moved, the re-rendered Head Prompt goes into the live session at once, and the logs record the
+ * new hashes — the moment later translations start answering differently.
+ */
+async function applyUpdatedRules() {
+  const before = sessions.layerHashes;
+  const latest = await configStore.load();
+  await applyRuntimeConfig(latest, sessions.current ? sessions.current.channelSlug : "");
+  logRulesUpdate(before);
+}
+
 if (configStore) {
   // chrome.storage.local.onChanged: every save from the settings page or another tab lands here.
   let lastBaseUrl = "";
-  configStore.onChanged((config) => {
+  configStore.onChanged((config, previous) => {
     if (lastBaseUrl && config.dshBaseUrl !== lastBaseUrl) resetProviderCache();
     lastBaseUrl = config.dshBaseUrl;
     if (!config.enabled) {
       // Master switch turned off: stop background health checks and drop queued batches immediately.
+      // The setting is logged before the pages leave, so the detach written at once carries it.
+      logConfigChange(previous, config);
       turnQueue = [];
-      for (const client of clients.values()) client.attached = false;
+      for (const client of clients.values()) {
+        if (client.attached) logChannelDetached(client, "disabled");
+        client.attached = false;
+      }
       stopHealthWatch();
       return;
     }
-    applyRuntimeConfig(config).catch(() => {});
+    applyRuntimeConfig(config)
+      .then(() => logConfigChange(previous, config))
+      .catch(() => {});
   });
 }
 
@@ -342,6 +399,7 @@ async function streamBatch(port, config, preset, batch, cues, prompt) {
  */
 async function retryBatch(port, client, config, preset, batch, cues, prompt, result) {
   const health = await hostHealth(config);
+  noteHostState(health, "retry");
   if (health !== "online") {
     post(port, "SESSION_STATUS", {
       session: sessions.current,
@@ -352,6 +410,8 @@ async function retryBatch(port, client, config, preset, batch, cues, prompt, res
   }
   const stalled = result.errorCode === "STALL_TIMEOUT" || result.errorCode === "HARD_TIMEOUT";
   if (stalled) {
+    // The hung run is cancelled on the SAME persistent session (Plan A) before the batch goes again.
+    logRuntimeEvent(client, "stall_cancel", { reason: result.errorCode, batchId: batch.batchId, retried: true });
     await sessions.endTurn(config, { stalled: true });
     post(port, "SESSION_STATUS", { session: sessions.current, hostState: "online", messageZh: "上一轮超时，已取消并在当前会话重试本批" });
     await new Promise((resolve) => setTimeout(resolve, 400));
@@ -371,6 +431,7 @@ async function runBatch(port, client, batch, cues, config) {
       onStatus: (status) => post(port, "SESSION_STATUS", status),
     }).catch(() => null);
     if (!session) return;
+    logChannelAttached(session, client.channelSlug, null, client, Boolean(config.activeSessionId));
   }
   const preset = getPreset(batch.presetId || config.activePresetId) || getPreset("balanced-hq");
   running = true;
@@ -396,6 +457,11 @@ async function runBatch(port, client, batch, cues, config) {
     const status = result.outcome === "ok" ? "completed" : result.outcome === "partial" ? "partial"
       : result.outcome === "timeout" ? "aborted" : "failed";
     const stalled = result.errorCode === "STALL_TIMEOUT" || result.errorCode === "HARD_TIMEOUT";
+    logTurn(record, client, { status, retryCount: batch.retryCount || 0 });
+    if (stalled) {
+      // A retry that stalled too: endTurn() cancels it, and this is the last trace of the turn.
+      logRuntimeEvent(client, "stall_cancel", { reason: result.errorCode, batchId: batch.batchId, retried: false });
+    }
     if (result.errorCode === "QUOTA_EXHAUSTED") {
       post(port, "SESSION_STATUS", { session, hostState: "offline", messageZh: "模型额度已用尽，翻译暂停；额度恢复后会继续" });
     }
@@ -406,11 +472,13 @@ async function runBatch(port, client, batch, cues, config) {
     }
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
+    const failed = record || failedRecord(session, batch, preset, message);
     post(port, "BATCH_FINISHED", {
       batchId: batch.batchId,
       status: "failed",
-      telemetry: record || failedRecord(session, batch, preset, message),
+      telemetry: failed,
     });
+    if (!record) logTurn(failed, client, { status: "failed", retryCount: batch.retryCount || 0 });
     post(port, "SESSION_STATUS", {
       session: sessions.current,
       hostState: error.code === "AUTH_401" ? "auth-error" : "offline",
@@ -443,6 +511,236 @@ function failedRecord(session, batch, preset, message) {
     errorCode: looksLikeQuotaExhaustion(message) ? "QUOTA_EXHAUSTED" : "TURN_ERROR",
     timestampMs: Date.now(),
   };
+}
+
+// ---------- runtime logs (data-model.md §14) ----------
+
+/** The TurnTelemetryRecord fields a "turn" entry carries, by name (data-model.md §14). */
+const TURN_LOG_FIELDS = Object.freeze([
+  "batchId", "cueCount", "coveredSpeechSec", "ttftMs", "thinkingMs", "toolMs", "totalTurnMs",
+  "throughputRatioR", "toolCallCount", "inputTokens", "outputTokens", "cacheReadTokens", "cacheHitRate",
+  "parsedCueCount", "missingCueCount", "outcome", "errorCode",
+]);
+/** What the page may report as RUNTIME_EVENT (extension-messaging.md §3.1). */
+const CONTENT_RUNTIME_EVENTS = Object.freeze(["overload_skip", "stream_detected", "host_error"]);
+/** Settings that are bookkeeping rather than a choice: their change is not an event. */
+const UNLOGGED_CONFIG_KEYS = Object.freeze(["activeSessionId", "reflectSessionId"]);
+
+/** The HUD's vocabulary for a failed host call. */
+function hostStateOf(error) {
+  const code = String((error && error.code) || "");
+  if (code === "AUTH_401") return "auth-error";
+  if (code === "WORKSPACE_ERROR") return "workspace-error";
+  return "offline";
+}
+
+/**
+ * The envelope every runtime log entry shares: the session, channel, caption transport and preset
+ * in force. An explicit `channelSlug` / `streamKind` overrides what the session and the attached
+ * page say (a switch is logged once the session has already moved on; a detach after the page stopped).
+ */
+function logEnvelope({ channelSlug, streamKind, presetId, sessionId } = {}) {
+  const session = sessions.current;
+  const page = [...clients.values()].find((client) => client.attached) || null;
+  return {
+    sessionId: sessionId !== undefined ? sessionId : (session ? session.sessionId : ""),
+    channelSlug: channelSlug !== undefined ? channelSlug
+      : (session && session.channelSlug) || (page ? page.channelSlug : "") || "",
+    streamKind: streamKind !== undefined ? streamKind : ((page && page.streamKind) || null),
+    presetId: presetId !== undefined ? presetId : (session ? session.presetId : ""),
+  };
+}
+
+/**
+ * The one way an entry reaches the logger. Observability is never allowed to disturb what the
+ * viewer is watching: an entry that cannot be queued is dropped, not thrown at a turn.
+ */
+function write(entry) {
+  try {
+    runtimeLogs.log(entry);
+  } catch {
+    // a broken entry costs one line of log, never a subtitle
+  }
+}
+
+/**
+ * Everything buffered goes to disk now, and expired chunks are pruned while at it. Handed to the
+ * reflection coordinator: [TBN-Reflect] must find the latest logs when it starts reading (FR-024).
+ */
+function flushRuntimeLogs() {
+  return runtimeLogs.flushAndPrune();
+}
+
+/**
+ * A successful attach. `channel_switch` when the single persistent session just moved from one
+ * channel to another — naming the dynamic prompt layers left in force — else `channel_attach`.
+ */
+function logChannelAttached(session, channelSlug, before, client, reused) {
+  const layers = sessions.layerHashes || {};
+  const envelope = logEnvelope({
+    channelSlug, streamKind: client.streamKind, presetId: session.presetId, sessionId: session.sessionId,
+  });
+  const switched = Boolean(before && before.channelSlug && channelSlug && before.channelSlug !== channelSlug);
+  write(switched ? {
+    ...envelope,
+    event: "channel_switch",
+    detail: {
+      fromChannelSlug: before.channelSlug,
+      toChannelSlug: channelSlug,
+      promptRulesHash: layers.promptRulesHash || "",
+      channelCardHash: layers.channelCardHash || "",
+      fromPromptRulesHash: before.promptRulesHash || "",
+      fromChannelCardHash: before.channelCardHash || "",
+    },
+  } : {
+    ...envelope,
+    event: "channel_attach",
+    detail: { channelSlug, resumed: Boolean(reused), turnCount: Number(session.turnCount) || 0 },
+  });
+}
+
+/** The viewer left this channel, or translation was switched off: on disk at once, the page may be closing. */
+function logChannelDetached(client, reason) {
+  write({
+    ...logEnvelope({ channelSlug: client.channelSlug, streamKind: client.streamKind }),
+    event: "channel_detach",
+    detail: { reason: String(reason || "detach").slice(0, 40) },
+  });
+  runtimeLogs.flush().catch(() => {});
+}
+
+/**
+ * One completed or failed translation turn with the full latency breakdown of its
+ * TurnTelemetryRecord, stamped with the turn's own completion time. Timeouts and errors reach the
+ * disk at once.
+ */
+function logTurn(record, client, { status = "", retryCount = 0 } = {}) {
+  if (!record) return;
+  const detail = {};
+  for (const field of TURN_LOG_FIELDS) detail[field] = record[field] === undefined ? null : record[field];
+  detail.status = status;
+  if (retryCount) detail.retryCount = retryCount;
+  write({
+    ...logEnvelope({
+      channelSlug: client.channelSlug, streamKind: client.streamKind, presetId: record.presetId, sessionId: record.sessionId,
+    }),
+    event: "turn",
+    ...(Number.isFinite(record.timestampMs) ? { atMs: record.timestampMs } : {}),
+    detail,
+  });
+}
+
+/** A runtime anomaly the background saw itself (data-model.md §14, `runtime_event`). */
+function logRuntimeEvent(client, kind, detail) {
+  write({
+    ...logEnvelope({ channelSlug: client.channelSlug, streamKind: client.streamKind }),
+    event: "runtime_event",
+    detail: { kind, ...detail },
+  });
+}
+
+/** A pacing anomaly or the caption transport in use, reported by the page (extension-messaging.md §3.1). */
+function acceptRuntimeEvent(client, payload) {
+  payload = payload && typeof payload === "object" ? payload : {};
+  const kind = String(payload.kind || "");
+  if (!CONTENT_RUNTIME_EVENTS.includes(kind)) return;
+  const streamKind = RUNTIME_LOG_STREAM_KINDS.includes(payload.streamKind) ? payload.streamKind : null;
+  if (streamKind) client.streamKind = streamKind;
+  const detail = { kind };
+  if (Number.isFinite(payload.lagSec)) detail.lagSec = Math.round(payload.lagSec * 10) / 10;
+  if (Number.isInteger(payload.skippedCount) && payload.skippedCount >= 0) detail.skippedCount = payload.skippedCount;
+  if (payload.reason) detail.reason = String(payload.reason).slice(0, 160);
+  write({
+    ...logEnvelope({ channelSlug: payload.channelSlug || client.channelSlug, streamKind: streamKind || undefined }),
+    event: "runtime_event",
+    detail,
+  });
+}
+
+/** The host state the logs last saw: trouble is written when it begins, not at every check. */
+let lastHostState = "online";
+
+/**
+ * Record host trouble once per change of state: `offline`, `auth-error` or `workspace-error`. A
+ * turn that merely timed out is already in its own "turn" entry, and recovering needs none — the
+ * next successful turn shows it.
+ */
+function noteHostState(state, source, extra = {}) {
+  if (state === lastHostState) return;
+  const previous = lastHostState;
+  lastHostState = state;
+  if (state === "online") return;
+  write({
+    ...logEnvelope(),
+    event: "runtime_event",
+    detail: { kind: "host_error", reason: state, source, previous, ...extra },
+  });
+}
+
+/**
+ * A setting changed while the extension is live. Only the NAMES of the changed settings are logged
+ * — a value could be the API key — plus the dynamic prompt layers now in force.
+ */
+function logConfigChange(previous, next) {
+  if (!previous || !next) return;
+  const changed = [];
+  for (const key of Object.keys(next)) {
+    if (UNLOGGED_CONFIG_KEYS.includes(key)) continue;
+    if (JSON.stringify(next[key]) !== JSON.stringify(previous[key])) changed.push(key.slice(0, 64));
+  }
+  if (!changed.length) return;
+  const layers = sessions.layerHashes || {};
+  write({
+    ...logEnvelope(),
+    event: "runtime_event",
+    detail: {
+      kind: "config_change",
+      source: "settings",
+      changed,
+      activePresetId: next.activePresetId || "",
+      promptRulesHash: layers.promptRulesHash || "",
+      channelCardHash: layers.channelCardHash || "",
+    },
+  });
+}
+
+/** Which dynamic prompt layers a reflection moved (L2 rules, L2b channel card): the rest is not an event. */
+function logRulesUpdate(before) {
+  const after = sessions.layerHashes;
+  if (!after) return;
+  const previous = before || {};
+  const changed = [];
+  if (previous.promptRulesHash !== after.promptRulesHash) changed.push("prompt_rules.md");
+  if (previous.channelCardHash !== after.channelCardHash) changed.push("channels/" + (after.channelSlug || "") + ".md");
+  if (!changed.length) return;
+  write({
+    ...logEnvelope(),
+    event: "runtime_event",
+    detail: {
+      kind: "config_change",
+      source: "reflection",
+      changed,
+      promptRulesHash: after.promptRulesHash,
+      channelCardHash: after.channelCardHash,
+    },
+  });
+}
+
+/**
+ * One best-effort retention sweep per worker start (FR-025): chunks older than 30 days go, nothing
+ * else is touched, and nothing waits on the result. The same once-per-lifetime latch guards the
+ * first flush, so a worker start never sweeps twice; every reflection flushes and prunes again.
+ */
+async function pruneRuntimeLogsAtStartup() {
+  if (!configStore) return;
+  try {
+    const config = await configStore.load();
+    // Switched off means idle: no request goes to the host until translation is on again.
+    if (!config.enabled || !config.workspaceId) return;
+    runtimeLogs.triggerPruneOnce();
+  } catch {
+    // best effort: the next flush prunes again
+  }
 }
 
 // ---------- explicit citations, for the hybrid preset ----------
@@ -503,6 +801,7 @@ function startHealthWatch() {
       return;
     }
     const state = await hostHealth(config);
+    noteHostState(state, "health-check");
     broadcast("SESSION_STATUS", { session: sessions.current, hostState: state, messageZh: statusMessage(state) });
   }, HEALTH_CHECK_MS);
 }
@@ -613,10 +912,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const result = await reflect.run({
           config,
           force: message.payload && message.payload.force !== false,
-          onRulesUpdated: async () => {
-            const fresh = await configStore.load();
-            await applyRuntimeConfig(fresh, sessions.current ? sessions.current.channelSlug : "");
-          },
+          onRulesUpdated: () => applyUpdatedRules(),
+          flushRuntimeLogs,
         });
         sendResponse({
           ok: Boolean(result && result.ok),
@@ -636,3 +933,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // No session is ever deleted by the extension: a "New Program" simply leaves the old [TBN-Sub] one
 // behind, and sessions created outside this extension are never touched.
+
+// Retention of the runtime logs, once per worker start (FR-025); it prunes again on every flush.
+pruneRuntimeLogsAtStartup();
