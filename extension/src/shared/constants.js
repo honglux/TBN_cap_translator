@@ -21,6 +21,10 @@ export const SESSION_TITLE_PREFIX = "[TBN-Sub] ";
 export const REFLECT_SESSION_TITLE_PREFIX = "[TBN-Reflect] ";
 export const REFLECT_DEFAULT_TITLE = "[TBN-Reflect] TBN-Translator";
 
+/** Dedicated dynamic card-title translation session (contract title-translation.md §1). */
+export const TITLE_SESSION_TITLE_PREFIX = "[TBN-Title] ";
+export const TITLE_DEFAULT_TITLE = "[TBN-Title] TBN-Translator";
+
 export const DISPLAY_MODES = Object.freeze(["zh-only", "bilingual", "en-only"]);
 export const DISPLAY_MODE_LABELS = Object.freeze({
   "zh-only": "纯中文",
@@ -35,7 +39,7 @@ export const SUBTITLE_SIZE_MODES = Object.freeze(["responsive", "fixed"]);
 export const SUBTITLE_LAYOUT_MODES = Object.freeze(["rollup", "popon"]);
 
 /** Settings that only ever live in this browser profile: never exported, imported or shared. */
-export const NON_PORTABLE_CONFIG_KEYS = Object.freeze(["dshApiKey", "activeSessionId", "workspaceId", "reflectSessionId"]);
+export const NON_PORTABLE_CONFIG_KEYS = Object.freeze(["dshApiKey", "activeSessionId", "workspaceId", "reflectSessionId", "titleSessionId"]);
 
 /** ExtensionConfig defaults (data-model.md §6). */
 export const DEFAULT_CONFIG = Object.freeze({
@@ -50,6 +54,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   selfIterationEnabled: true,
   reflectIntervalDays: 7,
   reflectSessionId: "",
+  titleSessionId: "",
   maxLagSeconds: 45,
   overloadSkipSeconds: 60,
   minHoldMs: 2000,

@@ -292,3 +292,11 @@
   text-overflow: ellipsis;
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95);
 }
+
+/* Portrait movie/series posters (2:3, 3:4, 9:16): cap the label strip to 26% so tall artwork
+   stays balanced while the 1–4 character title remains large and elder-legible (research.md R7). */
+[class*="_aspect23_"] > .tbnsub-card-label,
+[class*="_aspect34_"] > .tbnsub-card-label,
+[class*="_aspect916_"] > .tbnsub-card-label {
+  height: 26%;
+}

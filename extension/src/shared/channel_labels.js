@@ -54,3 +54,31 @@ export function lookupChannelLabel(href) {
   if (!parsed) return null;
   return BY_MEDIA_ID.get(parsed.mediaId) || BY_SLUG.get(parsed.slug) || null;
 }
+
+const ENGLISH_WORDS = Object.freeze({
+  tbn: "TBN", uk: "UK", tv: "TV", ejtv: "EJTV", tci: "TCI",
+});
+
+/** Human-readable English hint of a channel slug (e.g. "tbn" → "TBN"). */
+function englishFromSlug(slug) {
+  return String(slug || "").split("-").filter(Boolean)
+    .map((word) => ENGLISH_WORDS[word] || (word.charAt(0).toUpperCase() + word.slice(1)))
+    .join(" ");
+}
+
+/**
+ * The 19 hand-tuned Live Channels as canonical TranslatedTitleEntry records (data-model.md §2,
+ * FR-010): source "pinned", immutable, seeded into workspace/title_translations.json as style
+ * reference. `updatedAtIso` is stamped verbatim when given.
+ */
+export function pinnedTitleEntries(updatedAtIso = new Date().toISOString()) {
+  const stamp = typeof updatedAtIso === "string" ? updatedAtIso.slice(0, 40) : "";
+  return LIVE_CHANNEL_LABELS.map((item) => ({
+    cardKey: `m:${item.mediaId}`,
+    zh: item.labelZh,
+    titleEn: englishFromSlug(item.slug),
+    shelfTitle: "Live Channels",
+    source: "pinned",
+    updatedAtIso: stamp,
+  }));
+}

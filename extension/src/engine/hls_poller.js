@@ -255,14 +255,18 @@ const segmentNumber = (uri) => {
 
 export class HlsPoller {
   /**
-   * @param fetchSegment  async (uri) => ArrayBuffer (CEA-608) or string (WebVTT)
-   * @param onSegment     (segment, data) => void, called once per new segment, in playlist order
-   * @param onError       (error, { retryInMs }) => void
-   * @param initialKeep   on the first poll, only queue the newest N segments (a long live playlist's
-   *                      older segments were already played: no point decoding them)
+   * @param fetchSegment    async (uri) => ArrayBuffer (CEA-608) or string (WebVTT)
+   * @param onSegment       (segment, data) => void, called once per new segment, in playlist order
+   * @param onError         (error, { retryInMs }) => void
+   * @param initialKeep     on the first poll, only queue the newest N segments (a long live playlist's
+   *                        older segments were already played: no point decoding them)
+   * @param initialKeepSec  duration-based alternative to `initialKeep`: on the first poll, walk back
+   *                        from the live edge and keep only enough newest segments to cover this many
+   *                        seconds (skipping 30-90 s of unseen pre-playback history regardless of
+   *                        whether the channel uses 3.2 s or 6 s segments)
    */
   constructor({ playlistUrl, fetchSegment, onSegment, onError = null, pollMs = PLAYLIST_POLL_MS, initialKeep = 0,
-    setTimer = (fn, ms) => setInterval(fn, ms), clearTimer = (id) => clearInterval(id),
+    initialKeepSec = 0, setTimer = (fn, ms) => setInterval(fn, ms), clearTimer = (id) => clearInterval(id),
     fetchText = (url, init) => fetch(url, init), now = Date.now }) {
     this.playlistUrl = playlistUrl;
     this.fetchSegment = fetchSegment;
@@ -270,6 +274,7 @@ export class HlsPoller {
     this.onError = onError;
     this.pollMs = pollMs;
     this.initialKeep = Math.max(0, Math.trunc(Number(initialKeep) || 0));
+    this.initialKeepSec = Math.max(0, Number(initialKeepSec) || 0);
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
     this.fetchText = fetchText;
@@ -336,8 +341,21 @@ export class HlsPoller {
     }
     const firstPoll = this.seen.size === 0;
     const { sequence, segments } = parseMediaPlaylist(text, this.playlistUrl);
-    const skipOld = firstPoll && this.initialKeep > 0 && segments.length > this.initialKeep
-      ? segments.length - this.initialKeep : 0;
+    let skipOld = 0;
+    if (firstPoll && segments.length > 1) {
+      if (this.initialKeepSec > 0) {
+        let keptSec = 0;
+        let keepCount = 0;
+        for (let i = segments.length - 1; i >= 0; i--) {
+          keepCount++;
+          keptSec += Number(segments[i].durationSec) || 3.2;
+          if (keptSec >= this.initialKeepSec) break;
+        }
+        skipOld = Math.max(0, segments.length - keepCount);
+      } else if (this.initialKeep > 0 && segments.length > this.initialKeep) {
+        skipOld = segments.length - this.initialKeep;
+      }
+    }
     segments.forEach((segment, index) => {
       if (this.seen.has(segment.uri)) return;
       this.seen.add(segment.uri);

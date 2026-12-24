@@ -27,6 +27,9 @@ workspace/.reflect_history/
 # --- Runtime logs the extension writes for [TBN-Reflect] (local only, 30-day retention) ---
 workspace/.runtime_logs/
 
+# --- Dynamic card title references written by the extension (personal, kept local) ---
+workspace/title_translations.json
+
 # --- Build outputs, recordings & generated exports ---
 dist/
 captions/

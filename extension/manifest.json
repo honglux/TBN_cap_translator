@@ -69,6 +69,7 @@
         "src/decoder/ts_parser.js",
         "src/decoder/vtt_parser.js",
         "src/shared/channel_labels.js",
+        "src/shared/title_protocol.js",
         "src/content/channel_overlay.js"
       ],
       "matches": [

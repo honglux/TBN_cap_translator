@@ -617,3 +617,16 @@ export async function streamReflectTurn(config, sessionId, prompt, {
     totalTurnMs: Math.round(performance.now() - started),
   };
 }
+
+/**
+ * One dynamic card-title translation turn ([TBN-Title], title-translation.md §1): reuses the same
+ * verified SSE streaming + 20 s MV3 `getPlatformInfo` keepalive as the reflection turn, with
+ * reflection-aligned background timeouts (data-model.md TitleTranslationSession.stallTimeoutMs
+ * 180000 / hardTimeoutMs 1200000; stall resets strictly on reasoning/tool_call/tool_result/delta).
+ * Returns { ok, text, outcome, errorCode, toolCallCount, totalTurnMs }.
+ */
+export async function streamTitleTurn(config, sessionId, prompt, {
+  stallTimeoutMs = 180000, hardTimeoutMs = 1200000, signal = null, onEvent = null,
+} = {}) {
+  return streamReflectTurn(config, sessionId, prompt, { stallTimeoutMs, hardTimeoutMs, signal, onEvent });
+}

@@ -6,12 +6,13 @@
 import { DEFAULT_WORKSPACE_TITLE, HEALTH_CHECK_MS, MODEL_ID, QUALITY_PRESETS, getPreset } from "../shared/constants.js";
 import { bookOf } from "../shared/bible.js";
 import { configStore } from "../shared/storage.js";
-import { validateConfig } from "../shared/validators.js";
+import { isConfigured, validateConfig } from "../shared/validators.js";
 import { buildBatchPrompt } from "../shared/harness_render.js";
 import { classifyPlaylistUrl, shouldAdoptPlaylist } from "../engine/hls_poller.js";
 import { dsh, hostHealth, looksLikeQuotaExhaustion, resetProviderCache, streamTurn } from "./dsh_client.js";
 import { SessionManager } from "./session_manager.js";
 import { ReflectManager, createReflectStateStore } from "./reflect_manager.js";
+import { TitleManager } from "./title_manager.js";
 import { RUNTIME_LOG_STREAM_KINDS, RuntimeLogger } from "./runtime_logger.js";
 /** Where the captured playlist of each tab survives a service-worker restart (MV3 unloads it). */
 const PLAYLIST_STORE_KEY = "tbnSubPlaylists";
@@ -29,6 +30,9 @@ const sessions = new SessionManager({ store: configStore });
 const reflectStateStore = typeof chrome !== "undefined" && chrome.storage && chrome.storage.local
   ? createReflectStateStore(chrome.storage.local) : null;
 const reflect = new ReflectManager({ store: configStore, client: dsh, stateStore: reflectStateStore });
+// Dedicated dynamic card-title coordinator ([TBN-Title]): independent of `running`/`turnQueue` and
+// of config.enabled — it serves Home Top-3 browse cards under the unified channelLabelsEnabled switch.
+const titleManager = new TitleManager({ store: configStore, client: dsh });
 // Runtime observability logs (FR-025, data-model.md §14): what the [TBN-Sub] conversation cannot
 // show on its own — channel attaches, switches and detaches, the latency breakdown of every turn,
 // stalls, compactions, host errors. They go to workspace\.runtime_logs\ for [TBN-Reflect] to read.
@@ -533,7 +537,7 @@ const TURN_LOG_FIELDS = Object.freeze([
 /** What the page may report as RUNTIME_EVENT (extension-messaging.md §3.1). */
 const CONTENT_RUNTIME_EVENTS = Object.freeze(["overload_skip", "stream_detected", "host_error", "no_captions"]);
 /** Settings that are bookkeeping rather than a choice: their change is not an event. */
-const UNLOGGED_CONFIG_KEYS = Object.freeze(["activeSessionId", "reflectSessionId"]);
+const UNLOGGED_CONFIG_KEYS = Object.freeze(["activeSessionId", "reflectSessionId", "titleSessionId"]);
 
 /** The HUD's vocabulary for a failed host call. */
 function hostStateOf(error) {
@@ -910,6 +914,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, ...status });
       } catch (error) {
         sendResponse({ ok: false, errorZh: error && error.message ? error.message : String(error) });
+      }
+    })();
+    return true;
+  }
+  if (message.type === "SYNC_TITLE_CACHE") {
+    (async () => {
+      try {
+        const config = await configStore.load();
+        if (!config || config.channelLabelsEnabled === false || !isConfigured(config)) {
+          sendResponse({ ok: true, skipped: true });
+          return;
+        }
+        const result = await titleManager.hydrate(config, null, { force: true });
+        sendResponse({ ok: true, ...(result || {}) });
+      } catch (error) {
+        sendResponse({ ok: false, errorZh: error && error.message ? error.message : String(error) });
+      }
+    })();
+    return true;
+  }
+  if (message.type === "REQUEST_CARD_TITLES") {
+    (async () => {
+      try {
+        const config = await configStore.load();
+        const items = message.payload && Array.isArray(message.payload.items) ? message.payload.items : [];
+        const result = await titleManager.requestCards(config, items);
+        sendResponse(result && typeof result === "object" ? result : { ok: false, queued: 0, translated: 0 });
+      } catch (error) {
+        sendResponse({ ok: false, queued: 0, translated: 0, errorZh: error && error.message ? error.message : String(error) });
       }
     })();
     return true;

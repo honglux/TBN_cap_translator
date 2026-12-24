@@ -18,11 +18,15 @@ import { OverlayUi } from "./overlay_ui.js";
 import { ChannelLabelOverlay } from "./channel_overlay.js";
 
 const WORKER_URL = "src/decoder/decoder_worker.js";
+/** Browser fast cache of translated card titles (title_manager.js TITLE_CACHE_KEY). */
+const TITLE_CACHE_KEY = "tbnSubTitleCache";
 const TICK_MS = 200;
 const ANCHOR_OFFSETS = 9; // recent anchors averaged into the pts → wall-clock estimate
 const OVERLOAD_REPORT_MS = 15000; // one overload_skip log entry per stretch of falling behind, not one per cue
 /** An episode is only called caption-less once it has been playing this long without any track. */
 const NO_CAPTIONS_GRACE_MS = 2500;
+/** On first live playlist poll, keep only this many newest seconds near the live edge (~15-19 s lead). */
+const LIVE_INITIAL_KEEP_SEC = 18;
 const VOD_KINDS = Object.freeze(["vod-vtt", "vod-vtt-hls"]);
 
 const normalize = (text) => String(text || "").split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
@@ -43,6 +47,7 @@ export class PageTranslator {
     this.cueByKey = new Map();
     this.cueById = new Map();
     this.anchorOffsets = [];
+    this.startupFloorCueId = 0; // earliest cue seen on screen while syncing a fresh live attach
     this.lastAnchorText = "";
     this.anchorObserver = null;
     this.tickTimer = null;
@@ -91,11 +96,78 @@ export class PageTranslator {
     this.buildUi();
     // Homepage / View All / channel-switcher card labels: independent of the translation Master
     // Switch (config.enabled) — an elder browsing channels keeps the labels even with translation off.
-    this.channelLabels = new ChannelLabelOverlay();
+    this.channelLabels = new ChannelLabelOverlay({
+      onMissingTitles: (items) => this.requestCardTitles(items),
+    });
+    await this.loadTitleCache();
     this.channelLabels.setEnabled(this.config.channelLabelsEnabled !== false);
+    this.installTitleCacheSync();
+    this.syncTitleCache();
     this.installListeners();
     this.installShortcuts();
     if (this.config.enabled) this.watchPage();
+  }
+
+  // ---------- dynamic card titles (002-dynamic-card-titles) ----------
+
+  /** Cold-start instant load of already saved dynamic titles from chrome.storage.local. */
+  async loadTitleCache() {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+    try {
+      const stored = await chrome.storage.local.get(TITLE_CACHE_KEY);
+      const cache = stored && stored[TITLE_CACHE_KEY];
+      if (this.channelLabels) this.channelLabels.setDynamicTitles(cache || null);
+    } catch {
+      // cache unavailable: pinned labels still render
+    }
+  }
+
+  /** Cross-tab live updates: newly persisted titles render on every open TBN+ tab. */
+  installTitleCacheSync() {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.onChanged
+      || typeof chrome.storage.onChanged.addListener !== "function") return;
+    this.titleCacheListener = (changes, areaName) => {
+      if (areaName !== undefined && areaName !== "local") return;
+      if (!changes || !changes[TITLE_CACHE_KEY]) return;
+      if (this.channelLabels) this.channelLabels.setDynamicTitles(changes[TITLE_CACHE_KEY].newValue || null);
+    };
+    chrome.storage.onChanged.addListener(this.titleCacheListener);
+  }
+
+  /** One-shot best-effort hydration from <workspace>/title_translations.json via the worker. */
+  syncTitleCache() {
+    if (!this.config || this.config.channelLabelsEnabled === false || !isConfigured(this.config)) return;
+    if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.sendMessage !== "function") return;
+    try {
+      const pending = chrome.runtime.sendMessage({ type: "SYNC_TITLE_CACHE", payload: {} });
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch {
+      // offline/unconfigured degradation is silent
+    }
+  }
+
+  /** Hand the batched untranslated Home Top-3 cards to the background [TBN-Title] coordinator. */
+  requestCardTitles(items) {
+    if (!items || !items.length) return;
+    if (!this.config || this.config.channelLabelsEnabled === false || !isConfigured(this.config)) return;
+    if (typeof chrome === "undefined" || !chrome.runtime || typeof chrome.runtime.sendMessage !== "function") return;
+    const payload = {
+      items: items.map((item) => ({
+        cardKey: item.cardKey,
+        titleEn: item.titleEn,
+        shelfTitle: item.shelfTitle || "",
+        cardKind: item.cardKind || "unknown",
+        mediaId: item.mediaId || "",
+        slug: item.slug || "",
+        rowIndex: Number.isInteger(item.rowIndex) ? item.rowIndex : 0,
+      })),
+    };
+    try {
+      const pending = chrome.runtime.sendMessage({ type: "REQUEST_CARD_TITLES", payload });
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch {
+      // silent: untranslated cards simply stay as English posters
+    }
   }
 
   // ---------- page plumbing ----------
@@ -146,12 +218,39 @@ export class PageTranslator {
     window.addEventListener("pagehide", () => {
       this.detach("unload");
       if (this.channelLabels) this.channelLabels.stop();
+      if (this.titleCacheListener && typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+        try {
+          chrome.storage.onChanged.removeListener(this.titleCacheListener);
+        } catch {
+          // page is going away anyway
+        }
+      }
     });
-    this.store.onChanged((config) => {
+    this.store.onChanged((config, previous) => {
       const wasEnabled = this.config && this.config.enabled;
       const wasConfigured = isConfigured(this.config || {});
+      const wasLabelsEnabled = this.config ? this.config.channelLabelsEnabled !== false : true;
+      const previousConfig = previous || this.config || {};
+      const previousWorkspace = previousConfig.workspaceId || "";
+      const previousBaseUrl = previousConfig.dshBaseUrl || "";
       this.config = config;
-      if (this.channelLabels) this.channelLabels.setEnabled(config.channelLabelsEnabled !== false);
+      const labelsEnabled = config.channelLabelsEnabled !== false;
+      if (this.channelLabels) {
+        if (labelsEnabled && !wasLabelsEnabled) this.channelLabels.resetSubmitted();
+        this.channelLabels.setEnabled(labelsEnabled);
+      }
+      if (labelsEnabled) {
+        const hostChanged = config.workspaceId !== previousWorkspace || config.dshBaseUrl !== previousBaseUrl;
+        if (wasLabelsEnabled && isConfigured(config) && (!wasConfigured || hostChanged)) {
+          // Settings became usable (or moved to another workspace/host) while a browse tab is open:
+          // hydrate the workspace titles and rescan without a page reload.
+          if (this.channelLabels) this.channelLabels.resetSubmitted();
+          this.syncTitleCache();
+          if (this.channelLabels) this.channelLabels.scan();
+        } else if (!wasLabelsEnabled) {
+          this.syncTitleCache();
+        }
+      }
       if (this.ui) {
         this.ui.setState(this.barState());
         this.ui.setHudVisible(Boolean(config.hudVisible));
@@ -309,6 +408,15 @@ export class PageTranslator {
     const gapMs = this.pausedAtMs ? Date.now() - this.pausedAtMs : 0;
     this.pausedAtMs = 0;
     if (gapMs > 5000) {
+      // A longer pause jumps back to the live edge: drop pre-pause queues and anchor clock offsets
+      // so stale pre-pause cues never trigger bogus overload skips when playback resumes.
+      if (this.queue) this.queue.flush();
+      if (this.engine) {
+        this.engine.reset();
+        this.engine.beginStartupSync();
+      }
+      this.startupFloorCueId = 0;
+      this.anchorOffsets = [];
       poller.skipListed().finally(() => {
         if (this.poller === poller && this.isPlaying()) poller.start();
       });
@@ -351,17 +459,56 @@ export class PageTranslator {
     const key = normalizeAnchor(text);
     if (!key) return;
     this.anchorSeen++;
-    const anchored = this.engine.noteAnchor(text, Date.now());
+    const now = Date.now();
+    const anchored = this.engine.noteAnchor(text, now);
     if (anchored) this.anchorMatched++;
-    let cue = this.cueByKey.get(key);
+    if (this.engine.awaitingStartupSync) {
+      // While aligning to the live playhead on channel open/resume, prune unseen pre-playhead cues
+      // still sitting in the translation queue so we neither pay to translate nor replay them.
+      const lineKeys = [key];
+      if (text.includes("\n")) {
+        for (const line of text.split("\n")) {
+          const lineKey = normalizeAnchor(line);
+          if (lineKey && !lineKeys.includes(lineKey)) lineKeys.push(lineKey);
+        }
+      }
+      const floorCue = anchored
+        ? this.cueById.get(anchored.cueId)
+        : this.recentCues.find((item) => lineKeys.includes(item.normalizedText));
+      if (floorCue && floorCue.cueId > this.startupFloorCueId) {
+        this.startupFloorCueId = floorCue.cueId;
+        if (this.queue) {
+          const dropped = this.queue.dropBefore(this.startupFloorCueId);
+          if (dropped) this.pendingCues = Math.max(0, this.pendingCues - dropped);
+        }
+      }
+    }
+    // Prefer the exact matched cueId over cueByKey so a repeated phrase ("Amen.") never feeds a
+    // stale PTS from minutes earlier into anchorOffsets.
+    let cue = anchored ? this.cueById.get(anchored.cueId) : null;
+    const freshKeyCue = (candidateKey) => {
+      const hit = this.cueByKey.get(candidateKey);
+      if (!hit) return null;
+      if (Number.isFinite(hit.capturedAtMs) && now - hit.capturedAtMs > 45000) return null;
+      return hit;
+    };
+    if (!cue) cue = freshKeyCue(key);
     if (!cue && text.includes("\n")) {
       const lines = text.split("\n");
-      for (let i = lines.length - 1; i >= 0 && !cue; i--) cue = this.cueByKey.get(normalizeAnchor(lines[i]));
+      for (let i = lines.length - 1; i >= 0 && !cue; i--) cue = freshKeyCue(normalizeAnchor(lines[i]));
     }
-    if (cue) {
+    if (cue && Number.isFinite(cue.pts90k)) {
       // Learn when this broadcast puts a cue's pts on screen, so a cue whose caption text never
       // matched on screen can still be placed in time.
-      this.anchorOffsets.push(Date.now() - (cue.pts90k / 90000) * 1000);
+      const offset = now - (cue.pts90k / 90000) * 1000;
+      if (this.anchorOffsets.length) {
+        const sorted = [...this.anchorOffsets].sort((a, b) => a - b);
+        const median = sorted[Math.floor(sorted.length / 2)];
+        // An ad break or program switch shifts the stream's PTS base by seconds or hours: keeping
+        // pre-break offsets would project new cues into the future and freeze the queue.
+        if (Math.abs(offset - median) > 15000) this.anchorOffsets = [];
+      }
+      this.anchorOffsets.push(offset);
       if (this.anchorOffsets.length > ANCHOR_OFFSETS) this.anchorOffsets.shift();
     }
     this.paint();
@@ -370,10 +517,18 @@ export class PageTranslator {
   /** Epoch ms at which the picture should reach this cue, from the anchors seen so far. */
   expectedShowAtMs(item) {
     if (!this.anchorOffsets.length) return null;
-    const cue = this.cueByKey.get(item.anchorKey);
-    if (!cue) return null;
+    // Look up by cueId (or the item's own ptsMs), NEVER cueByKey: a later duplicate phrase must
+    // not overwrite this cue's timestamp into the future.
+    const cue = this.cueById.get(item.cueId);
+    const ptsMs = cue && Number.isFinite(cue.pts90k) ? (cue.pts90k / 90000) * 1000
+      : (Number.isFinite(item.ptsMs) ? item.ptsMs : null);
+    if (ptsMs === null) return null;
     const sorted = [...this.anchorOffsets].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)] + (cue.pts90k / 90000) * 1000;
+    const expected = sorted[Math.floor(sorted.length / 2)] + ptsMs;
+    const now = Date.now();
+    // Sanity bound: a live HLS caption never legitimately leads playback by > 30 s or trails by > 120 s.
+    if (expected - now > 30000 || now - expected > 120000) return null;
+    return expected;
   }
 
   // ---------- attaching and detaching ----------
@@ -396,11 +551,10 @@ export class PageTranslator {
       } else {
         this.startDecoder();
         this.startPacing();
+        if (this.engine) this.engine.beginStartupSync();
       }
-      // Cues decoded in the first moments come from the window the picture has already played (the
-      // stream leads by ~17 s). They were never on screen while the extension was attached, so they
-      // are marked and left out instead of pushing every later cue behind them.
       this.attachAtMs = Date.now();
+      this.startupFloorCueId = 0;
       this.pausedAtMs = 0; // a fresh attach starts from the live edge, not from an old pause
       this.hasChineseOutput = false; // native captions stay visible until the first Chinese line
       this.masterResolveToken += 1;
@@ -459,6 +613,7 @@ export class PageTranslator {
     this.cueByKey.clear();
     this.cueById.clear();
     this.anchorOffsets = [];
+    this.startupFloorCueId = 0;
     this.pendingCues = 0;
   }
 
@@ -630,7 +785,7 @@ export class PageTranslator {
       if (!this.vttDecoder) this.vttDecoder = new StreamVttDecoder();
       const poller = new HlsPoller({
         playlistUrl: info.playlistUrl,
-        initialKeep: 5,
+        initialKeepSec: LIVE_INITIAL_KEEP_SEC,
         fetchSegment: async (uri) => {
           const response = await fetch(uri, { cache: "no-store", credentials: "omit" });
           if (!response.ok) throw new Error("segment HTTP " + response.status);
@@ -645,6 +800,7 @@ export class PageTranslator {
     }
     const poller = new HlsPoller({
       playlistUrl: info.playlistUrl,
+      initialKeepSec: LIVE_INITIAL_KEEP_SEC,
       fetchSegment: async (uri) => {
         const response = await fetch(uri, { cache: "no-store", credentials: "omit" });
         if (!response.ok) throw new Error("segment HTTP " + response.status);
@@ -726,15 +882,10 @@ export class PageTranslator {
 
   onDecoded(message) {
     if (!message || message.type !== "CUES_DECODED" || !message.cues || !message.cues.length) return;
-    // WebVTT already skips the played history via initialKeep: its cues are all upcoming, so no
-    // join-window filter (which would drop the very cues about to be shown).
-    const isVtt = Boolean(this.activeStream && this.activeStream.kind === "webvtt");
-    const joinWindow = !isVtt && this.attachAtMs ? Date.now() - this.attachAtMs < 4000 : false;
     for (const cue of message.cues) {
       this.recentCues.push(cue);
       this.cueByKey.set(cue.normalizedText, cue);
       this.cueById.set(cue.cueId, cue);
-      if (joinWindow && cue.sourceKind !== "webvtt") cue.fromJoinWindow = true;
       if (this.queue) this.queue.push(cue);
     }
     if (this.recentCues.length > RECENT_CUE_CACHE) {
@@ -1023,13 +1174,12 @@ export class PageTranslator {
     const coveredIds = translated.coveredCueIds && translated.coveredCueIds.length ? translated.coveredCueIds : [translated.cueId];
     const covered = coveredIds.map((cueId) => this.cueById.get(cueId)).filter(Boolean);
     const first = covered.length ? covered[0] : this.recentCues.find((item) => item.cueId === coveredIds[0]);
-    if (first && first.fromJoinWindow && !this.engine.anchorByKey.has(first.normalizedText)) {
-      // Its English caption was on screen before the extension started: showing it now would only put
-      // the subtitle behind the picture for good.
-      if (!this.joinNoticeShown) {
-        this.joinNoticeShown = true;
-        this.ui.notify("已从当前画面开始翻译", 3);
-      }
+    const anchorKeys = [...new Set(covered.map((cue) => cue.normalizedText).filter(Boolean))];
+    if (!anchorKeys.length && first && first.normalizedText) anchorKeys.push(first.normalizedText);
+    const maxCoveredId = coveredIds.reduce((max, id) => Math.max(max, Number(id) || 0), Number(translated.cueId) || 0);
+    if (this.engine && this.engine.awaitingStartupSync && this.startupFloorCueId > 0 && maxCoveredId < this.startupFloorCueId) {
+      // Unseen pre-playback cue whose translation returned after the live playhead already moved
+      // past it: drop silently instead of queuing behind-the-picture history.
       return;
     }
     // One merged translation covers several English cues: bilingual mode shows all of the source text
@@ -1042,8 +1192,10 @@ export class PageTranslator {
       zhText: translated.zhText,
       enText,
       readyAtMs: translated.readyAtMs || Date.now(),
-      anchorKey: first ? first.normalizedText : null,
+      anchorKey: anchorKeys[0] || null,
+      anchorKeys,
       ptsMs: first ? (first.pts90k / 90000) * 1000 : null,
+      capturedAtMs: first && Number.isFinite(first.capturedAtMs) ? first.capturedAtMs : null,
     });
     this.paint();
   }

@@ -212,6 +212,20 @@ export class CoalescingQueue {
     return dropped;
   }
 
+  /** Drop waiting cues strictly older than `minCueId` (startup live-sync skips unseen pre-playhead cues). */
+  dropBefore(minCueId) {
+    if (!Number.isFinite(minCueId) || !this.pending.length) return 0;
+    const before = this.pending.length;
+    this.pending = this.pending.filter((cue) => cue.cueId >= minCueId);
+    const dropped = before - this.pending.length;
+    if (!this.pending.length) {
+      this.clearTimer.call(null, this.timer);
+      this.timer = null;
+      this.sentenceHoldSinceMs = null;
+    }
+    return dropped;
+  }
+
   find(batchId) {
     return this.batches.find((batch) => batch.batchId === batchId) || null;
   }

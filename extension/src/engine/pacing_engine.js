@@ -34,14 +34,28 @@ export class PacingEngine {
     this.items = new Map(); // cueId -> PlaybackQueueItem
     this.order = []; // cueIds in the order they were queued
     this.finishedIds = new Set(); // cues already shown or skipped: a re-sent batch must not redraw them
-    this.anchorByKey = new Map(); // normalizedText -> anchor time (ms)
+    this.anchorByKey = new Map(); // normalizedText -> unclaimed anchor time (ms)
+    this.consumedAnchorAt = new Map(); // normalizedText -> last claimed anchor time (ms)
     this.showing = null;
     this.shownAtMs = 0;
     this.lastCueAtMs = 0;
     this.skippedCount = 0;
     this.anchorsSeen = 0;
     this.paused = false;
+    this.awaitingStartupSync = false;
+    this.startupFirstCueAtMs = 0;
     this.revision = 0; // bumps on every change the overlay should redraw
+  }
+
+  /**
+   * Align to the live playhead on channel open or long-pause resume: hold back unseen pre-playback
+   * cues until the first real on-screen anchor matches, then jump straight to the current subtitle
+   * instead of fast-forwarding through 15-30 s of history the viewer never saw.
+   */
+  beginStartupSync() {
+    this.awaitingStartupSync = true;
+    this.startupFirstCueAtMs = 0;
+    this.revision++;
   }
 
   syncConfig(config) {
@@ -84,6 +98,7 @@ export class PacingEngine {
     this.anchorsSeen++;
     const keys = [fullKey];
     const rawLines = String(text || "").split(/\r?\n/);
+    const bottomLineKey = rawLines.length > 1 ? normalizeAnchor(rawLines[rawLines.length - 1]) : fullKey;
     if (rawLines.length > 1) {
       // Roll-up captions (RU2/RU3/RU4) keep the previous line on top and roll the new line underneath,
       // while the decoder emits one cue per rolled line: index each line on its first appearance.
@@ -94,33 +109,75 @@ export class PacingEngine {
     }
     this.anchorByKey.set(fullKey, atMs);
     for (let i = 1; i < keys.length; i++) {
-      if (!this.anchorByKey.has(keys[i])) this.anchorByKey.set(keys[i], atMs);
+      const lineKey = keys[i];
+      // A line that just rolled up to the top row after already matching a cue must not re-seed
+      // anchorByKey as an unclaimed timestamp for some future repetition of the same phrase.
+      const consumed = this.consumedAnchorAt.get(lineKey);
+      if (lineKey !== bottomLineKey && consumed !== undefined && atMs - consumed < ROLLUP_STAY_MS) continue;
+      const prev = this.anchorByKey.get(lineKey);
+      // Keep the first-seen time while the same caption rolls up (~2-4 s), but refresh when the
+      // same short phrase ("Amen.", "Hallelujah!") is spoken again later.
+      if (prev === undefined || atMs - prev >= ROLLUP_STAY_MS) this.anchorByKey.set(lineKey, atMs);
     }
     while (this.anchorByKey.size > 400) this.anchorByKey.delete(this.anchorByKey.keys().next().value);
     const keySet = new Set(keys);
     let matched = null;
-    for (const candidate of this.items.values()) {
-      if (candidate.displayState !== "waiting" || !keySet.has(candidate.anchorKey)) continue;
-      if (candidate.anchorSeenAtMs === null) {
-        candidate.anchorSeenAtMs = atMs;
-        candidate.pacingMode = Math.max(0, atMs - candidate.readyAtMs) <= ON_TIME_WINDOW_MS || candidate.readyAtMs <= atMs ? "on-time" : "elastic-delayed";
-        this.revision++;
-      }
+    // Match in chronological cueId order and consume each matched key once so one on-screen
+    // utterance never anchors two separate future repetitions or leaves a stale entry behind.
+    for (const cueId of this.order) {
+      const candidate = this.items.get(cueId);
+      if (!candidate || candidate.displayState !== "waiting" || candidate.anchorSeenAtMs !== null) continue;
+      const hitKey = candidate.anchorKeys.find((k) => keySet.has(k));
+      if (!hitKey) continue;
+      candidate.anchorSeenAtMs = atMs;
+      candidate.pacingMode = Math.max(0, atMs - candidate.readyAtMs) <= ON_TIME_WINDOW_MS || candidate.readyAtMs <= atMs ? "on-time" : "elastic-delayed";
+      this.revision++;
+      keySet.delete(hitKey);
+      this.anchorByKey.delete(hitKey);
+      this.recordConsumedAnchor(hitKey, atMs);
       matched = candidate;
     }
     return matched;
   }
 
+  recordConsumedAnchor(key, atMs) {
+    if (!key) return;
+    this.consumedAnchorAt.set(key, atMs);
+    while (this.consumedAnchorAt.size > 400) this.consumedAnchorAt.delete(this.consumedAnchorAt.keys().next().value);
+  }
+
   /** A translated cue is ready. `enText` is the English cue it belongs to (for anchors and bilingual mode). */
-  enqueue({ cueId, zhText, enText = "", readyAtMs = this.now(), anchorKey = null, ptsMs = null }) {
+  enqueue({ cueId, zhText, enText = "", readyAtMs = this.now(), anchorKey = null, anchorKeys = null, ptsMs = null, capturedAtMs = null }) {
     if (!zhText || this.items.has(cueId) || this.finishedIds.has(cueId)) return null;
-    const key = anchorKey || normalizeAnchor(enText);
-    const seen = key ? this.anchorByKey.get(key) : undefined;
+    const rawKeys = Array.isArray(anchorKeys) && anchorKeys.length
+      ? anchorKeys
+      : [anchorKey || normalizeAnchor(enText)];
+    const keys = [...new Set(rawKeys.map((k) => normalizeAnchor(k)).filter(Boolean))];
+    const key = keys[0] || "";
+    const captureMs = Number.isFinite(capturedAtMs) ? capturedAtMs : null;
+    let seen;
+    let matchedKey = "";
+    for (const candidateKey of keys) {
+      const at = this.anchorByKey.get(candidateKey);
+      if (at === undefined) continue;
+      // Causality guard: a cue decoded from the live HLS lookahead stream at `captureMs` cannot
+      // have appeared on screen minutes earlier — that entry belongs to an earlier repeated phrase.
+      if (captureMs !== null && at < captureMs - ANCHOR_CAPTURE_GRACE_MS) continue;
+      if (seen === undefined || at < seen) {
+        seen = at;
+        matchedKey = candidateKey;
+      }
+    }
+    if (matchedKey) {
+      this.anchorByKey.delete(matchedKey);
+      this.recordConsumedAnchor(matchedKey, seen);
+    }
     const item = {
       cueId,
       zhText,
       enText,
       anchorKey: key,
+      anchorKeys: keys,
       anchorSeenAtMs: seen === undefined ? null : seen,
       readyAtMs,
       ptsMs: Number.isFinite(ptsMs) ? ptsMs : null,
@@ -133,7 +190,7 @@ export class PacingEngine {
     this.items.set(cueId, item);
     this.order.push(cueId);
     this.order.sort((a, b) => a - b);
-    if (item.anchorSeenAtMs === null && seen !== undefined) item.anchorSeenAtMs = seen;
+    if (this.awaitingStartupSync && !this.startupFirstCueAtMs) this.startupFirstCueAtMs = readyAtMs;
     this.revision++;
     return item;
   }
@@ -150,7 +207,11 @@ export class PacingEngine {
     this.order = [];
     this.finishedIds.clear();
     this.anchorByKey.clear();
+    this.consumedAnchorAt.clear();
     this.showing = null;
+    this.anchorsSeen = 0;
+    this.awaitingStartupSync = false;
+    this.startupFirstCueAtMs = 0;
     this.revision++;
   }
 
@@ -181,6 +242,46 @@ export class PacingEngine {
       this.forget(done.cueId);
       this.showing = null;
       this.revision++;
+    }
+    if (this.awaitingStartupSync) {
+      // Startup live-sync: before showing the first subtitle of a live attach/resume, jump straight
+      // to the current on-screen caption rather than racing through unseen pre-playback HLS history.
+      let latestAnchored = null;
+      for (const cueId of this.order) {
+        const item = this.items.get(cueId);
+        if (item && item.displayState === "waiting" && item.anchorSeenAtMs !== null) {
+          latestAnchored = item;
+        }
+      }
+      if (latestAnchored) {
+        let droppedStartup = 0;
+        for (const cueId of [...this.order]) {
+          if (cueId >= latestAnchored.cueId) break;
+          const item = this.items.get(cueId);
+          if (!item || item.displayState !== "waiting") continue;
+          if (item.anchorSeenAtMs === null || atMs - item.anchorSeenAtMs > STARTUP_SYNC_MAX_LAG_MS) {
+            item.displayState = "skipped";
+            this.forget(cueId);
+            droppedStartup++;
+          }
+        }
+        if (droppedStartup) this.revision++;
+      } else if (this.order.length) {
+        const waitedSince = this.startupFirstCueAtMs || atMs;
+        if (!this.startupFirstCueAtMs) this.startupFirstCueAtMs = atMs;
+        // Wait briefly for the first real on-screen anchor rather than showing pre-playback history
+        // whose PTS is already in the past; fall back after STARTUP_SYNC_FALLBACK_MS if no anchor ever arrives.
+        if (atMs - waitedSince < STARTUP_SYNC_FALLBACK_MS) return null;
+        const keepFrom = Math.max(0, this.order.length - 2);
+        for (const cueId of this.order.slice(0, keepFrom)) {
+          const item = this.items.get(cueId);
+          if (!item || item.displayState !== "waiting") continue;
+          item.displayState = "skipped";
+          this.forget(cueId);
+        }
+        this.awaitingStartupSync = false;
+        this.revision++;
+      }
     }
     // Overload: skip the backlog that is more than overloadSkipSeconds behind the picture.
     let skipped = 0;
@@ -216,6 +317,7 @@ export class PacingEngine {
     // A cue that reaches the screen with its caption (give or take a quarter second) is on time.
     next.pacingMode = next.anchorSeenAtMs !== null && next.lagSec <= 0.25 ? "on-time" : "elastic-delayed";
     this.showing = next;
+    if (this.awaitingStartupSync) this.awaitingStartupSync = false;
     this.lastCueAtMs = atMs;
     this.revision++;
     return this.view(next);
@@ -227,22 +329,43 @@ export class PacingEngine {
     return Math.max(0, atMs - item.readyAtMs);
   }
 
-  /** Is the head of the queue due on screen now? (Its caption is on screen, its expected time came, or
-   *  the bounded anchor wait has passed while anchors prove the caption line is moving.) */
+  /** Sanity-bounded PTS-derived expected display time, or null when absent or clearly poisoned. */
+  expectedOf(item, atMs = this.now()) {
+    const expected = this.expectedShowAtMs ? this.expectedShowAtMs(item) : null;
+    if (expected === null || expected === undefined || !Number.isFinite(expected)) return null;
+    // Live HLS captions never legitimately lead playback by more than MAX_EXPECTED_LEAD_MS (30 s):
+    // a far-future projection means a PTS jump/discontinuity or duplicate-text collision.
+    if (expected - atMs > MAX_EXPECTED_LEAD_MS) return null;
+    return expected;
+  }
+
+  /** True when a later waiting cue already appeared on screen (the picture has moved past `item`). */
+  hasLaterAnchoredCue(item) {
+    if (!item) return false;
+    for (const cueId of this.order) {
+      if (cueId <= item.cueId) continue;
+      const later = this.items.get(cueId);
+      if (later && later.displayState === "waiting" && later.anchorSeenAtMs !== null) return true;
+    }
+    return false;
+  }
+
+  /** Is the head of the queue due on screen now? (Its caption is on screen, a later cue already
+   *  appeared on screen, its sanity-bounded expected time came, or the bounded anchor wait passed.) */
   isReadyToShow(item, atMs) {
     if (!item || item.displayState !== "waiting") return false;
     if (item.anchorSeenAtMs !== null) return true;
-    const expected = this.expectedShowAtMs ? this.expectedShowAtMs(item) : null;
-    if (expected !== null && expected !== undefined) return expected <= atMs;
-    return this.anchorsSeen > 0 && atMs - item.readyAtMs >= ANCHOR_WAIT_MS;
+    if (this.hasLaterAnchoredCue(item)) return true;
+    const expected = this.expectedOf(item, atMs);
+    if (expected !== null) return expected <= atMs;
+    if (this.anchorsSeen > 0) return atMs - item.readyAtMs >= ANCHOR_WAIT_MS;
+    return atMs - item.readyAtMs >= NO_ANCHOR_FALLBACK_MS;
   }
 
   /** Wall-clock time (epoch ms) at which a cue is due on screen, or null when only stream PTS is known. */
-  wallTimeOf(item) {
+  wallTimeOf(item, atMs = this.now()) {
     if (item.anchorSeenAtMs !== null && item.anchorSeenAtMs !== undefined) return item.anchorSeenAtMs;
-    const expected = this.expectedShowAtMs ? this.expectedShowAtMs(item) : null;
-    if (expected !== null && expected !== undefined && Number.isFinite(expected)) return expected;
-    return null;
+    return this.expectedOf(item, atMs);
   }
 
   /** Time span between two cues in the same clock domain (never mixing stream PTS with epoch ms). */
@@ -362,6 +485,18 @@ const SENTENCE_END = /[。！？!?…][”’」』"')\]]*$/;
 const MERGE_MAX_GAP_MS = 8000;
 /** On-time lookahead lines (already translated from HLS lead) may join up to this far ahead. */
 const MERGE_LOOKAHEAD_MS = 6000;
+/** How long a single roll-up line lingers on the top row before a repeat counts as a new utterance. */
+const ROLLUP_STAY_MS = 15000;
+/** A cue decoded from live HLS lookahead cannot have aired much before it was captured. */
+const ANCHOR_CAPTURE_GRACE_MS = 15000;
+/** Live HLS lookahead never legitimately places a cue further ahead than this; beyond it is PTS drift. */
+const MAX_EXPECTED_LEAD_MS = 30000;
+/** Safety valve when .jw-captions never emits any anchor mutations on a channel. */
+const NO_ANCHOR_FALLBACK_MS = 18000;
+/** During startup live-sync, silently skip warm-up cues already further behind the screen than this. */
+const STARTUP_SYNC_MAX_LAG_MS = 6000;
+/** Safety valve: if .jw-captions never matches an anchor after the first cue arrives, display anyway. */
+const STARTUP_SYNC_FALLBACK_MS = 12000;
 
 /**
  * Join two Chinese fragments the way a subtitle reads: no space inside a Chinese sentence, one space

@@ -9,6 +9,7 @@ import {
   NO_BIBLE_WORKSPACE_SECTION,
   QUALITY_FIRST_THINKING_SECTION,
   REFLECT_HEAD_PROMPT,
+  TITLE_HEAD_PROMPT,
 } from "./harness_prompts.js";
 
 /** Quality-first caps for the two dynamic prompt layers (contract §7.1). */
@@ -176,6 +177,13 @@ export function renderReflectPrompt(workspacePath) {
   const stripped = stripTrailingSeparator(String(workspacePath || ""));
   if (!stripped.trim()) throw new Error("WORKSPACE_PATH_UNRESOLVED");
   return REFLECT_HEAD_PROMPT.split("{{WORKSPACE_PATH}}").join(stripped);
+}
+
+/** The verbatim title Head Prompt (title-translation.md §2) with the workspace path filled in. */
+export function renderTitleHeadPrompt(workspacePath) {
+  const stripped = stripTrailingSeparator(String(workspacePath || ""));
+  if (!stripped.trim()) throw new Error("WORKSPACE_PATH_UNRESOLVED");
+  return TITLE_HEAD_PROMPT.split("{{WORKSPACE_PATH}}").join(stripped);
 }
 
 /** The 1-line reminder that opens every batch prompt (contract §4). Only live turns tag the channel. */

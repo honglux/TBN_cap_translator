@@ -11,6 +11,7 @@ import {
   SESSION_TITLE_PREFIX,
   SUBTITLE_LAYOUT_MODES,
   SUBTITLE_SIZE_MODES,
+  TITLE_SESSION_TITLE_PREFIX,
 } from "./constants.js";
 
 /** Canonical anchor key of a caption: lower-case letters and digits only (data-model.md §1). */
@@ -65,6 +66,7 @@ const CONFIG_RULES = Object.freeze({
   selfIterationEnabled: (value) => (typeof value === "boolean" ? { ok: true, value } : { ok: false, reason: "必须是开关值" }),
   reflectIntervalDays: (value) => range(value, 1, 30, true),
   reflectSessionId: (value) => (typeof value === "string" && value.length <= 128 ? { ok: true, value } : { ok: false, reason: "过长" }),
+  titleSessionId: (value) => (typeof value === "string" && value.length <= 128 ? { ok: true, value } : { ok: false, reason: "过长" }),
   maxLagSeconds: (value) => range(value, 10, 120, true),
   overloadSkipSeconds: (value) => range(value, 10, 180, true),
   minHoldMs: (value) => range(value, 1600, 3000, true),
@@ -93,11 +95,12 @@ const LABELS = Object.freeze({
   dshBaseUrl: "DSH 服务地址", dshApiKey: "API Key", workspaceId: "翻译工作区", activePresetId: "质量预设",
   displayMode: "显示模式", activeSessionId: "会话 ID", customSystemPrompt: "自定义提示词", enabled: "翻译开关",
   selfIterationEnabled: "自动反思自迭代", reflectIntervalDays: "反思间隔天数", reflectSessionId: "反思会话 ID",
+  titleSessionId: "标题翻译会话 ID",
   hudVisible: "调试面板", maxLagSeconds: "最大延时", overloadSkipSeconds: "过载阈值", minHoldMs: "最短停留时间",
   maxHoldMs: "最长停留时间", msPerChar: "每字阅读时间", idleClearSeconds: "空窗保留秒数",
   strictMinHoldOnTime: "准时字幕完整停留", displayMergeEnabled: "显示层拼接短残句",
   displayMergeMaxChars: "拼接最大字数", displayMergeShortThreshold: "短残句阈值",
-  channelLabelsEnabled: "首页频道中文标签",
+  channelLabelsEnabled: "首页前三排与直播频道卡片中文标签",
   subtitleLayoutMode: "字幕布局", subtitleRollupRows: "上滚行数",
   sentenceBoundaryEnabled: "等待英文整句收尾", sentenceHoldMs: "等待整句最长时间",
   subtitleSizeMode: "字号模式", subtitleFontScale: "字号倍率", subtitleFontSizePx: "字号",
@@ -257,3 +260,6 @@ export const isOwnedSessionTitle = (title) => typeof title === "string" && title
 
 /** True only for the single persistent reflection session (contract §2.2b, never a [TBN-Sub] one). */
 export const isReflectSessionTitle = (title) => typeof title === "string" && title.startsWith(REFLECT_SESSION_TITLE_PREFIX);
+
+/** True only for the dedicated dynamic card-title session (never [TBN-Sub] or [TBN-Reflect]). */
+export const isTitleSessionTitle = (title) => typeof title === "string" && title.startsWith(TITLE_SESSION_TITLE_PREFIX);
