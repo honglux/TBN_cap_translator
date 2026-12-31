@@ -139,6 +139,7 @@
 | the Law / the Prophets / the Writings | 律法书 / 先知书 / 圣卷 | |
 | the Gospels / Epistles | 福音书 / 书信 | |
 | parable | 比喻 | |
+| katalyma（路加福音 2:7 的希腊词） | 讨论原词时保留 katalyma；一般经文引用按新译本作「客店」 | 指住宅内的客房／内室，不是商业客店；讲员解释原词时常直接读出 |
 | the Sermon on the Mount / the Beatitudes | 登山宝训 / 八福 | |
 | the Ten Commandments | 十诫 | |
 | Psalm / Psalms | 诗篇（第 N 篇） | 不说「诗篇 N 章」 |

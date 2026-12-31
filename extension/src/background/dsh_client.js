@@ -378,6 +378,9 @@ export async function streamTurn(config, sessionId, prompt, {
   const cues = [];
   const openCalls = [];
   let mark = 0;
+  let stepStartMs = 0;
+  let firstOutputMs = null;
+  let stepReasoningCounted = false;
   let outcome = "error";
   let errorCode = "STREAM_CLOSED";
 
@@ -405,6 +408,7 @@ export async function streamTurn(config, sessionId, prompt, {
     const kind = event.type;
     if (kind === "delta") {
       if (record.ttftMs === null) record.ttftMs = elapsed;
+      if (firstOutputMs === null) firstOutputMs = elapsed;
       const chunk = event.data && event.data.delta ? event.data.delta : "";
       deltas.push(chunk);
       for (const cue of parser.push(chunk)) {
@@ -412,12 +416,30 @@ export async function streamTurn(config, sessionId, prompt, {
         if (onCue) onCue(cue);
       }
     } else if (kind === "reasoning") {
-      record.thinkingMs += Math.max(0, elapsed - mark);
+      const hasReasoningText = Boolean(event.data
+        && String(event.data.delta ?? event.data.reasoning ?? event.data.thinking ?? "").trim());
+      if (firstOutputMs === null) {
+        // Streaming or pre-output reasoning: measure directly from the previous progress mark.
+        record.thinkingMs += Math.max(0, elapsed - mark);
+        stepReasoningCounted = true;
+      } else if (!stepReasoningCounted && hasReasoningText) {
+        // dsh-web-service 0.10.4 flushes the step's aggregated reasoning block right AFTER the
+        // step's delta/tool_call frames (so elapsed - mark is ~0 ms). Credit the pre-output span
+        // of this step so HUD and runtime logs reflect actual reasoning latency.
+        record.thinkingMs += Math.max(0, firstOutputMs - stepStartMs);
+        stepReasoningCounted = true;
+      }
     } else if (kind === "tool_call") {
+      if (firstOutputMs === null) firstOutputMs = elapsed;
       record.toolCallCount++;
       openCalls.push(elapsed);
     } else if (kind === "tool_result") {
       if (openCalls.length) record.toolMs += Math.max(0, elapsed - openCalls.shift());
+      if (!openCalls.length) {
+        stepStartMs = elapsed;
+        firstOutputMs = null;
+        stepReasoningCounted = false;
+      }
     } else if (kind === "usage") {
       const usage = (event.data && event.data.usage) || {};
       record.inputTokens += Number(usage.inputTokens) || 0;

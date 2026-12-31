@@ -23,6 +23,8 @@ TBN（Trinity Broadcasting Network）的节目以讲道、敬拜、访谈和见�
 | Matt Hagee | 马特·哈吉 | 约翰·哈吉之子 |
 | Jonathan Cahn | 乔纳森·卡恩 | 《哈拿尼雅之约》等作者 |
 | Joseph Prince | 约瑟·普林斯 | 新造教会（新加坡） |
+| Kirk Cameron | 柯克·卡梅隆 | 演员、福音节目主持人；字幕中常简称 Kirk（柯克） |
+| Lee Strobel | 李·斯特罗贝尔 | 基督教护教学者、作家；字幕中常简称 Lee（李） |
 | Creflo Dollar | 克雷弗洛·多拉 | World Changers Church International；恩典信息讲员，字幕中也作 Dr. Dollar（多拉博士） |
 | Brian Houston | 布莱恩·休斯顿 | Hillsong |
 | Carl Lentz | 卡尔·伦茨 | |
