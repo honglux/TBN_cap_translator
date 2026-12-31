@@ -5,7 +5,7 @@
 import { MODEL_ID, getPreset } from "../shared/constants.js";
 import { isOwnedSessionTitle, makeSessionTitle } from "../shared/validators.js";
 import { renderLayeredHarnessPrompt } from "../shared/harness_render.js";
-import { dsh, HostError, providerFor } from "./dsh_client.js";
+import { dsh, HostError, providerFor, resolveWorkspacePath } from "./dsh_client.js";
 
 export const READ_ONLY_PRESET = "read-only";
 
@@ -51,13 +51,9 @@ export class SessionManager {
    * absent (404), comment-only or over their cap.
    */
   async promptFor(config, preset, channelSlug = "") {
-    const workspaces = await dsh.workspaces(config);
-    const list = Array.isArray(workspaces) ? workspaces : [];
-    const chosen = list.find((item) => item.id === config.workspaceId);
-    const workspacePath = (chosen && chosen.path) || "";
+    const workspacePath = await resolveWorkspacePath(config, { client: dsh });
     if (!workspacePath) {
-      throw new HostError("WORKSPACE_ERROR",
-        `工作区 ${config.workspaceId || "(空)"} 没有路径（${list.length} 个工作区：${list.slice(0, 3).map((item) => item.id).join(", ")}）`);
+      throw new HostError("WORKSPACE_ERROR", `工作区 ${config.workspaceId || "(空)"} 没有可用路径`);
     }
     const basePath = workspacePath.replace(/[\\/]+$/, "");
     let bibleAvailable = false;

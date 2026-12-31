@@ -9,7 +9,10 @@ import { configStore } from "../shared/storage.js";
 import { isConfigured, validateConfig } from "../shared/validators.js";
 import { buildBatchPrompt } from "../shared/harness_render.js";
 import { classifyPlaylistUrl, shouldAdoptPlaylist } from "../engine/hls_poller.js";
-import { dsh, hostHealth, looksLikeQuotaExhaustion, resetProviderCache, streamTurn } from "./dsh_client.js";
+import {
+  dsh, hostHealth, looksLikeQuotaExhaustion, rememberWorkspacePath, resetProviderCache,
+  resolveWorkspacePath, streamTurn,
+} from "./dsh_client.js";
 import { SessionManager } from "./session_manager.js";
 import { ReflectManager, createReflectStateStore } from "./reflect_manager.js";
 import { TitleManager } from "./title_manager.js";
@@ -777,10 +780,9 @@ async function readVerse(config, reference) {
   if (!book) return null;
   let lines = verseCache.get(book.code);
   if (!lines) {
-    const workspaces = await dsh.workspaces(config);
-    const workspace = workspaces.find((item) => item.id === config.workspaceId);
-    if (!workspace || !workspace.path) return null;
-    const directory = workspace.path.replace(/[\\/]+$/, "") + "\\bible\\cnvs_en";
+    const workspacePath = await resolveWorkspacePath(config, { client: dsh });
+    if (!workspacePath) return null;
+    const directory = workspacePath.replace(/[\\/]+$/, "") + "\\bible\\cnvs_en";
     const entries = await dsh.directoryEntries(config, directory);
     const file = (entries || []).find((entry) => String(entry.name || "").includes("_" + book.code.toUpperCase() + "_"));
     if (!file) return null;
@@ -869,12 +871,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const status = await dsh.status(config, { timeoutMs: 10000 });
         const models = await dsh.models(config);
         const workspaces = await dsh.workspaces(config);
+        const resolvedWorkspaces = await Promise.all((workspaces || []).map(async (workspace) => ({
+          id: workspace.id,
+          name: workspace.title || workspace.name,
+          path: workspace.path || await resolveWorkspacePath(config, { client: dsh, workspace }).catch(() => ""),
+        })));
         sendResponse({
           ok: true,
           statusCode: 200,
           status,
           models: (models.models || []).map((model) => model.id),
-          workspaces: (workspaces || []).map((workspace) => ({ id: workspace.id, name: workspace.title || workspace.name, path: workspace.path })),
+          workspaces: resolvedWorkspaces,
         });
       } catch (error) {
         sendResponse({ ok: false, statusCode: error.status || null, errorZh: error.message || String(error) });
@@ -887,6 +894,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const config = validateConfig(message.payload || {}).config;
       try {
         const created = await dsh.createWorkspace(config, message.payload.path, message.payload.name || DEFAULT_WORKSPACE_TITLE);
+        if (created && created.id && message.payload.path) {
+          rememberWorkspacePath(config, created.id, message.payload.path, dsh);
+        }
         sendResponse({ ok: true, workspaceId: created.id });
       } catch (error) {
         sendResponse({ ok: false, errorZh: error.message || String(error) });

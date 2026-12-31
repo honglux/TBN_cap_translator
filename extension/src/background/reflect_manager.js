@@ -18,7 +18,7 @@ import { isReflectSessionTitle } from "../shared/validators.js";
 import {
   PROMPT_RULES_MAX_CHARS, renderReflectPrompt, sanitizeRulesBlock, shortHash,
 } from "../shared/harness_render.js";
-import { dsh, providerFor, streamReflectTurn } from "./dsh_client.js";
+import { dsh, providerFor, resolveWorkspacePath, streamReflectTurn } from "./dsh_client.js";
 import { DAY_MS, RUNTIME_LOG_DIR, formatLocalIso } from "./runtime_logger.js";
 
 export { DAY_MS };
@@ -393,15 +393,13 @@ export class ReflectManager {
 
   /** Absolute path of the configured translation workspace. */
   async workspacePathFor(config) {
-    const workspaces = await this.client.workspaces(config);
-    const list = Array.isArray(workspaces) ? workspaces : [];
-    const chosen = list.find((item) => item.id === config.workspaceId);
-    if (!chosen || !chosen.path) {
+    const path = await resolveWorkspacePath(config, { client: this.client });
+    if (!path) {
       const error = new Error("翻译工作区不可用");
       error.code = "WORKSPACE_ERROR";
       throw error;
     }
-    return chosen.path;
+    return path;
   }
 
   /**

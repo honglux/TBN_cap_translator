@@ -8,6 +8,8 @@ const TERMINAL = new Set(["turn_end", "done", "error", "http_error", "transport_
 /** GET /models names the provider that owns a model; POST /sessions only honours reasoningEffort with it. */
 const PROVIDER_TTL_MS = 300000; // the host does not change providers mid-viewing
 const providers = new Map(); // base URL -> { provider, atMs }
+/** DSH 0.4.0 omits `path` on GET /workspaces; resolved session `cwd` values are cached per client. */
+let workspacePathCaches = new WeakMap(); // client -> Map<baseUrl|workspaceId, { path, atMs }>
 
 export class HostError extends Error {
   constructor(code, message, status = null) {
@@ -245,9 +247,100 @@ export async function providerFor(config, { force = false } = {}) {
   return provider;
 }
 
-/** Forget the provider lookup (the settings page changed the host). */
+/** Forget the provider and workspace-path lookups (the settings page changed the host). */
 export function resetProviderCache() {
   providers.clear();
+  workspacePathCaches = new WeakMap();
+}
+
+function workspaceCacheFor(client) {
+  let cache = workspacePathCaches.get(client);
+  if (!cache) {
+    cache = new Map();
+    workspacePathCaches.set(client, cache);
+  }
+  return cache;
+}
+
+const workspaceCacheKey = (config, workspaceId) => `${String((config && config.dshBaseUrl) || "")}|${String(workspaceId || "")}`;
+
+/** Remember a newly created or resolved workspace path so DSH 0.4.0 empty workspaces resolve too. */
+export function rememberWorkspacePath(config, workspaceId, path, client = dsh) {
+  const clean = String(path || "").trim();
+  if (!clean || !workspaceId || !client) return;
+  workspaceCacheFor(client).set(workspaceCacheKey(config, workspaceId), { path: clean, atMs: Date.now() });
+}
+
+const directWorkspacePath = (workspace) => String(
+  (workspace && (workspace.path || workspace.cwd || workspace.rootPath || workspace.directory)) || "",
+).trim();
+
+/**
+ * Resolve the absolute local path of a workspace across both DSH 0.3.x (which returns `path` on
+ * GET /workspaces) and DSH 0.4.0+ (which omits `path` on GET /workspaces and reports `cwd` on
+ * GET /sessions/{id}). Returns "" when the workspace does not exist or has no resolvable path.
+ */
+export async function resolveWorkspacePath(config, { client = dsh, force = false, workspace = null } = {}) {
+  const workspaceId = String((workspace && workspace.id) || (config && config.workspaceId) || "").trim();
+  if (!workspaceId || !client) return "";
+  let chosen = workspace;
+  if (!chosen) {
+    const workspaces = await client.workspaces(config);
+    const list = Array.isArray(workspaces) ? workspaces : [];
+    chosen = list.find((item) => item && item.id === workspaceId) || null;
+  }
+  if (!chosen) return "";
+  const direct = directWorkspacePath(chosen);
+  if (direct) {
+    rememberWorkspacePath(config, workspaceId, direct, client);
+    return direct;
+  }
+  const cache = workspaceCacheFor(client);
+  const key = workspaceCacheKey(config, workspaceId);
+  const cached = cache.get(key);
+  if (!force && cached && Date.now() - cached.atMs < PROVIDER_TTL_MS) return cached.path;
+  if (typeof client.getSession !== "function") return "";
+
+  const candidates = [];
+  const pushId = (id) => {
+    const value = typeof id === "string" ? id.trim() : "";
+    if (value && !candidates.includes(value)) candidates.push(value);
+  };
+  if (config && config.workspaceId === workspaceId) {
+    pushId(config.titleSessionId);
+    pushId(config.activeSessionId);
+    pushId(config.reflectSessionId);
+  }
+  if (Array.isArray(chosen.sessionIds)) {
+    for (const id of chosen.sessionIds.slice(0, 6)) pushId(id);
+  }
+  if (!candidates.length && typeof client.listSessions === "function") {
+    try {
+      const list = await client.listSessions(config, workspaceId);
+      const sorted = [...(Array.isArray(list) ? list : [])]
+        .sort((a, b) => Number((b && b.updatedAt) || 0) - Number((a && a.updatedAt) || 0));
+      for (const item of sorted.slice(0, 6)) pushId(item && (item.id || item.sessionId));
+    } catch {
+      // fall through: return "" below
+    }
+  }
+  for (const sessionId of candidates.slice(0, 6)) {
+    let detail = null;
+    try {
+      detail = await client.getSession(config, sessionId);
+    } catch {
+      detail = null;
+    }
+    if (!detail || typeof detail !== "object") continue;
+    const detailWorkspaceId = detail.workspaceId || detail.workspace_id || "";
+    if (detailWorkspaceId && detailWorkspaceId !== workspaceId) continue;
+    const cwd = String(detail.cwd || detail.workspacePath || detail.path || "").trim();
+    if (cwd) {
+      rememberWorkspacePath(config, workspaceId, cwd, client);
+      return cwd;
+    }
+  }
+  return "";
 }
 
 /** Health as the HUD shows it: "online", "offline", "auth-error". */

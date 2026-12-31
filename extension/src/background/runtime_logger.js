@@ -11,7 +11,7 @@
 //   * Never delay a subtitle: log() touches no network and never throws.
 //   * Never leak, never destroy: no credential or personal path may reach a chunk, and pruning
 //     deletes only expired chunks that this logger itself could have written.
-import { dsh } from "./dsh_client.js";
+import { dsh, resolveWorkspacePath } from "./dsh_client.js";
 
 export const RUNTIME_LOG_RETENTION_DAYS = 30;
 export const RUNTIME_LOG_DIR = ".runtime_logs";
@@ -289,11 +289,9 @@ export function isUrgentRuntimeEntry(entry) {
 
 // ---------- the logger ----------
 
-/** Find the path of the configured workspace the way SessionManager does. */
+/** Find the path of the configured workspace across DSH 0.3.x (workspace.path) and 0.4.0+ (session.cwd). */
 async function workspacePathFromHost(client, config) {
-  const list = await client.workspaces(config);
-  const chosen = (Array.isArray(list) ? list : []).find((item) => item && item.id === config.workspaceId);
-  return chosen && chosen.path ? chosen.path : "";
+  return resolveWorkspacePath(config, { client });
 }
 
 const stripSeparators = (path) => String(path || "").replace(/[\\/]+$/, "");

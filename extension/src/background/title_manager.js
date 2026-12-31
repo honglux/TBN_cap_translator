@@ -14,7 +14,7 @@ import {
   MAX_TITLE_BATCH_SIZE, buildTitleBatchPrompt, isValidCardKey, mergeTitleEntries,
   normalizeTitleStoreFile, parseTitleBatchResponse, serializeTitleStoreFile,
 } from "../shared/title_protocol.js";
-import { dsh, providerFor, streamTitleTurn } from "./dsh_client.js";
+import { dsh, providerFor, resolveWorkspacePath, streamTitleTurn } from "./dsh_client.js";
 
 export const TITLE_CACHE_KEY = "tbnSubTitleCache";
 export const TITLE_FILE_NAME = "title_translations.json";
@@ -184,15 +184,13 @@ export class TitleManager {
   // ---------- workspace resolution & file sync ----------
 
   async workspacePathFor(config) {
-    const workspaces = await this.client.workspaces(config);
-    const list = Array.isArray(workspaces) ? workspaces : [];
-    const chosen = list.find((item) => item.id === config.workspaceId);
-    if (!chosen || !chosen.path) {
+    const path = await resolveWorkspacePath(config, { client: this.client });
+    if (!path) {
       const error = new Error("翻译工作区不可用");
       error.code = "WORKSPACE_ERROR";
       throw error;
     }
-    return chosen.path;
+    return path;
   }
 
   /** Safe overwrite protocol of dsh-web-service 0.10.4: remove old file then upload (contract §4). */
