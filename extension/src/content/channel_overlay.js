@@ -15,7 +15,11 @@ import {
 
 export const CARD_LABEL_CLASS = "tbnsub-card-label";
 export const CARD_LABEL_TEXT_CLASS = "tbnsub-card-label-text";
+export const CARD_LABEL_LIVE_CLASS = "tbnsub-card-label-live";
 export const CARD_HOST_CLASS = "tbnsub-card-host";
+/** Shelf titles that identify the Live Channels row even for newly added live channels. */
+const LIVE_SHELF_TITLE = /^live(?:\s+channels?|\s+tv|\s+streams?)?$/i;
+export const isLiveShelfTitle = (title) => LIVE_SHELF_TITLE.test(String(title || "").replace(/\s+/g, " ").trim());
 /** Regions whose card links are navigation, players or hero banners — never poster cards. */
 export const EXCLUDED_CARD_SELECTOR = [
   ".jwplayer", "header", "nav", "footer",
@@ -482,7 +486,7 @@ export class ChannelLabelOverlay {
         });
         if (!hit) continue;
         active.add(anchor);
-        this.apply(anchor, hit);
+        this.apply(anchor, { ...hit, isLive: Boolean(hit.pinned) });
       }
 
       // 2) Home Top-3 non-featured shelves: pinned + cached dynamic labels, collect untranslated.
@@ -490,11 +494,13 @@ export class ChannelLabelOverlay {
         const cards = extractHomeTopShelfCards(this.doc, { viewportWidth, lookup: this.lookup });
         for (const card of cards) {
           if (!card.anchor || !card.host) continue;
+          const liveRow = isLiveShelfTitle(card.shelfTitle);
           const pinned = typeof this.lookup === "function" ? this.lookup(card.href) : null;
           if (pinned) {
             active.add(card.anchor);
             this.apply(card.anchor, {
               host: card.host, labelZh: pinned.labelZh, cardKey: `m:${pinned.mediaId}`, mediaId: pinned.mediaId,
+              isLive: true,
             });
             continue;
           }
@@ -503,6 +509,7 @@ export class ChannelLabelOverlay {
             active.add(card.anchor);
             this.apply(card.anchor, {
               host: card.host, labelZh: entry.zh, cardKey: card.cardKey, mediaId: card.mediaId || "",
+              isLive: liveRow,
             });
             continue;
           }
@@ -515,7 +522,7 @@ export class ChannelLabelOverlay {
     }
   }
 
-  apply(anchor, { host, labelZh, cardKey = "", mediaId = "" }) {
+  apply(anchor, { host, labelZh, cardKey = "", mediaId = "", isLive = false }) {
     if (!host || !labelZh) return;
     this.maybeMarkHost(host);
     let label = directLabel(host);
@@ -523,7 +530,9 @@ export class ChannelLabelOverlay {
     const currentCardKey = label && label.getAttribute ? label.getAttribute("data-tbnsub-cardkey") || "" : "";
     const currentMediaId = label && label.getAttribute ? label.getAttribute("data-tbnsub-mediaid") || "" : "";
     const sameIdentity = cardKey ? currentCardKey === cardKey : (mediaId ? currentMediaId === mediaId : true);
-    if (label && textEl && sameIdentity && textEl.textContent === labelZh) {
+    const wantLive = Boolean(isLive);
+    const hasLive = Boolean(label && label.classList && label.classList.contains(CARD_LABEL_LIVE_CLASS));
+    if (label && textEl && sameIdentity && hasLive === wantLive && textEl.textContent === labelZh) {
       this.labels.set(anchor, { host, label });
       return; // already exactly right: do not touch the DOM
     }
@@ -540,6 +549,10 @@ export class ChannelLabelOverlay {
       textEl.className = CARD_LABEL_TEXT_CLASS;
       label.textContent = "";
       label.appendChild(textEl);
+    }
+    if (label.classList) {
+      if (wantLive) label.classList.add(CARD_LABEL_LIVE_CLASS);
+      else label.classList.remove(CARD_LABEL_LIVE_CLASS);
     }
     if (cardKey && label.getAttribute("data-tbnsub-cardkey") !== cardKey) {
       label.setAttribute("data-tbnsub-cardkey", cardKey);

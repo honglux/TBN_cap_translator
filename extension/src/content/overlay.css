@@ -293,6 +293,15 @@
   text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95);
 }
 
+/* Live Channels row: warm gold lettering on the dark strip to distinguish live TV from VOD cards. */
+.tbnsub-card-label.tbnsub-card-label-live {
+  border-top-color: rgba(255, 214, 90, 0.42);
+}
+
+.tbnsub-card-label.tbnsub-card-label-live .tbnsub-card-label-text {
+  color: #ffd65a;
+}
+
 /* Portrait movie/series posters (2:3, 3:4, 9:16): cap the label strip to 26% so tall artwork
    stays balanced while the 1–4 character title remains large and elder-legible (research.md R7). */
 [class*="_aspect23_"] > .tbnsub-card-label,
